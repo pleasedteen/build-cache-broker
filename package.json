@@ -1,0 +1,21 @@
+{
+  "name": "ci-cache-warmup",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Durable CI cache warm-up queue with independently restartable cache service and workers",
+  "type": "commonjs",
+  "main": "dist/queue-server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "fixtures": "node dist/make-fixtures.js",
+    "start:queue": "node dist/queue-server.js",
+    "start:cache": "node dist/cache-server.js",
+    "start:worker": "node dist/worker.js",
+    "build:read": "node dist/build.js",
+    "verify": "npm run build && node dist/make-fixtures.js && node dist/verify.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0"
+  }
+}

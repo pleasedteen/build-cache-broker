@@ -1,0 +1,66 @@
+{
+  "generator": "ci-cache-warmup/make-fixtures",
+  "note": "Deterministic local fixtures used by workers to prepare cache layers.",
+  "layers": [
+    {
+      "key": "base:alpine-3.20",
+      "file": "layers/alpine.bin",
+      "size": 4096,
+      "checksum": "31066f2bf0fa0c35411a1e0bf3accac179f47cb05f4b8995b8d6b518d226f86a"
+    },
+    {
+      "key": "deps:npm-lock-9f2a",
+      "file": "layers/npm-deps.bin",
+      "size": 65536,
+      "checksum": "0569ceb50181a7e0ec7a41968960bbc17bf036acc43698559513a5741a74417f"
+    },
+    {
+      "key": "toolchain:rust-1.80",
+      "file": "layers/rust-toolchain.bin",
+      "size": 32768,
+      "checksum": "c84b79066e8da09745b693b8733c63b8570d7bf8145b52246c450ea921183679"
+    },
+    {
+      "key": "app:web-frontend",
+      "file": "layers/web-app.bin",
+      "size": 16384,
+      "checksum": "04e129f895992a49c30616c73f05f178ae7e54de849148e05313a36c4a798c33"
+    },
+    {
+      "key": "app:api-service",
+      "file": "layers/api-app.bin",
+      "size": 16384,
+      "checksum": "d3099113592ea7389de66fb3a2502b55c594c3135696e959cf213fcc73991833"
+    },
+    {
+      "key": "test:unit-fixtures",
+      "file": "layers/unit-fixtures.bin",
+      "size": 8192,
+      "checksum": "4ba3b3725acbf8b10105e1fd3aadf0b2c505e41f2f47501d9ec4eca4bedbf2db"
+    },
+    {
+      "key": "test:e2e-fixtures",
+      "file": "layers/e2e-fixtures.bin",
+      "size": 8192,
+      "checksum": "ee44df73910dd875a4c59e2c6afc38faafffdcde6f30dcadc046c0bc35c31071"
+    },
+    {
+      "key": "assets:images",
+      "file": "layers/images.bin",
+      "size": 12288,
+      "checksum": "b23f6935ab9889cdd5a957d698e2b9c9a15eb5209b175fbf4e064b75339b9912"
+    },
+    {
+      "key": "assets:fonts",
+      "file": "layers/fonts.bin",
+      "size": 6144,
+      "checksum": "06343c8cfe4dfa83931e15fb00eb69f942d8fbf03985110a80223dcbcf718b58"
+    },
+    {
+      "key": "docs:site",
+      "file": "layers/docs.bin",
+      "size": 2048,
+      "checksum": "c074b5b6c430c1bbffdd272c37baf4e75b569d9fff1ec4e49026e78d5c7f8fa3"
+    }
+  ]
+}

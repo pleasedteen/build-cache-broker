@@ -1,0 +1,28 @@
+{
+  "web-build": [
+    "base:alpine-3.20",
+    "deps:npm-lock-9f2a",
+    "app:web-frontend",
+    "test:unit-fixtures"
+  ],
+  "api-build": [
+    "base:alpine-3.20",
+    "deps:npm-lock-9f2a",
+    "app:api-service",
+    "test:e2e-fixtures"
+  ],
+  "rust-build": [
+    "base:alpine-3.20",
+    "toolchain:rust-1.80",
+    "deps:npm-lock-9f2a"
+  ],
+  "docs-build": [
+    "base:alpine-3.20",
+    "docs:site"
+  ],
+  "assets-build": [
+    "base:alpine-3.20",
+    "assets:images",
+    "assets:fonts"
+  ]
+}
