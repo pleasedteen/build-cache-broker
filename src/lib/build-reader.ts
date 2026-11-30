@@ -2,9 +2,12 @@
  * Build-side reader. A build NEVER reads layers directly; it asks the cache for
  * its group manifest, which only exists after the queue finalized the whole
  * group. Then it downloads every layer and checks checksums.
+ *
+ * Works over both HTTP(S) and in-process `inproc://` cache URLs.
  */
 import { createHash } from 'node:crypto';
 import type { CacheGroupManifest } from './types';
+import { remoteCall } from './http-client';
 
 export interface LayerReadResult {
   key: string;
@@ -37,9 +40,11 @@ function sha256(buf: Buffer): string {
 
 export async function readGroup(cacheUrl: string, requestId: string): Promise<GroupReadResult> {
   const base = cacheUrl.replace(/\/+$/, '');
-  const manifestRes = await fetch(`${base}/groups/${encodeURIComponent(requestId)}`, {
-    signal: AbortSignal.timeout(3000),
-  });
+  const manifestRes = await remoteCall(
+    `${base}/groups/${encodeURIComponent(requestId)}`,
+    {},
+    3000,
+  );
   if (!manifestRes.ok) {
     const body = (await manifestRes.json().catch(() => ({}))) as { error?: string; message?: string };
     throw new GroupNotReadyError(
@@ -53,7 +58,7 @@ export async function readGroup(cacheUrl: string, requestId: string): Promise<Gr
   // layer downloads, and the group is already guaranteed committed.
   const layers = await Promise.all(
     manifest.layers.map(async (layer): Promise<LayerReadResult> => {
-      const res = await fetch(`${base}${layer.downloadUrl}`, { signal: AbortSignal.timeout(3000) });
+      const res = await remoteCall(`${base}${layer.downloadUrl}`, {}, 3000);
       if (!res.ok) {
         throw new GroupNotReadyError(res.status, 'layer_unreadable', `layer ${layer.key} unreadable`);
       }

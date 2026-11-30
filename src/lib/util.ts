@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { FenceRevokedError, InstanceClosedError } from './fence';
 
 export function parseArgs(argv = process.argv.slice(2)): Record<string, string> {
   const out: Record<string, string> = {};
@@ -55,8 +56,16 @@ export async function ensureDir(dir: string): Promise<void> {
 /**
  * Durable-ish atomic write: write a sibling temp file, fsync it, then rename.
  * A crash leaves either the old file or the new file, never a partial JSON.
+ *
+ * `guard` is invoked synchronously immediately before the rename. Services pass
+ * their instance fence so a stopped or fenced-off instance cannot publish a
+ * snapshot even if a late in-flight call reaches the write stage.
  */
-export async function atomicWriteFile(file: string, data: string | Buffer): Promise<void> {
+export async function atomicWriteFile(
+  file: string,
+  data: string | Buffer,
+  guard?: () => void,
+): Promise<void> {
   await ensureDir(dirname(file));
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   const fh = await open(tmp, 'w');
@@ -67,6 +76,7 @@ export async function atomicWriteFile(file: string, data: string | Buffer): Prom
     await fh.close();
   }
   try {
+    guard?.();
     await rename(tmp, file);
   } catch (err) {
     await unlink(tmp).catch(() => undefined);
@@ -85,8 +95,12 @@ export async function atomicWriteFile(file: string, data: string | Buffer): Prom
   }
 }
 
-export async function atomicWriteJson(file: string, value: unknown): Promise<void> {
-  await atomicWriteFile(file, JSON.stringify(value));
+export async function atomicWriteJson(
+  file: string,
+  value: unknown,
+  guard?: () => void,
+): Promise<void> {
+  await atomicWriteFile(file, JSON.stringify(value), guard);
 }
 
 export async function readJson<T>(req: IncomingMessage, limit = 1_000_000): Promise<T> {
@@ -139,6 +153,96 @@ export function sendError(res: ServerResponse, err: unknown): void {
   }
   const message = err instanceof Error ? err.message : String(err);
   sendJson(res, 500, { error: 'internal_error', message });
+}
+
+// ---------------------------------------------------------------------------
+// Transport-neutral service messages (shared by HTTP and inproc transports)
+// ---------------------------------------------------------------------------
+
+export interface ServiceMessage {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body: Buffer;
+}
+
+export function jsonResponse(status: number, value: unknown): { status: number; headers: Record<string, string>; body: Buffer } {
+  const body = Buffer.from(JSON.stringify(value), 'utf8');
+  return {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(body.length),
+      'cache-control': 'no-store',
+    },
+    body,
+  };
+}
+
+export function binaryResponse(
+  status: number,
+  body: Buffer,
+  extraHeaders: Record<string, string> = {},
+): { status: number; headers: Record<string, string>; body: Buffer } {
+  return {
+    status,
+    headers: {
+      'content-type': 'application/octet-stream',
+      'content-length': String(body.length),
+      'cache-control': 'no-store',
+      ...extraHeaders,
+    },
+    body,
+  };
+}
+
+export function errorResponse(err: unknown): { status: number; headers: Record<string, string>; body: Buffer } {
+  if (err instanceof HttpError) {
+    return jsonResponse(err.status, { error: err.code, message: err.message, ...err.extra });
+  }
+  // A stopped/fenced instance answering a late call: explicitly a retryable
+  // 503 rather than an opaque 500, so workers and queues back off and retry
+  // against the replacement instance.
+  if (err instanceof InstanceClosedError) {
+    return jsonResponse(503, {
+      error: 'instance_closed',
+      message: err.message,
+      instanceId: err.instanceId,
+      retryable: true,
+    });
+  }
+  if (err instanceof FenceRevokedError) {
+    return jsonResponse(503, {
+      error: 'fence_revoked',
+      message: err.message,
+      instanceId: err.instanceId,
+      ownerId: err.ownerId,
+      retryable: true,
+    });
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return jsonResponse(500, { error: 'internal_error', message });
+}
+
+export function serviceBody(req: ServiceMessage, limit = 8_000_000): Buffer {
+  if (req.body.length > limit) throw new HttpError(413, 'body_too_large', `body exceeds ${limit} bytes`);
+  return req.body;
+}
+
+export function serviceJson<T>(req: ServiceMessage, limit = 1_000_000): T {
+  const body = serviceBody(req, limit);
+  if (body.length === 0) return {} as T;
+  try {
+    return JSON.parse(body.toString('utf8')) as T;
+  } catch {
+    throw new HttpError(400, 'invalid_json', 'request body is not valid JSON');
+  }
+}
+
+export type Logger = (event: string, data?: Record<string, unknown>) => void;
+
+export function makeLogger(service: string): Logger {
+  return (event: string, data: Record<string, unknown> = {}) => jsonLog(service, event, data);
 }
 
 export function jsonLog(service: string, event: string, data: Record<string, unknown> = {}): void {

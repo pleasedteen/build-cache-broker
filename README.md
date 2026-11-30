@@ -11,11 +11,14 @@
 ```bash
 npm install          # 仅需一次，依赖安装时间不计入验证预算
 npm run verify       # 构建 + 生成夹具 + 端到端验证，约 10s 内完成（预算 80s）
+npm run demo:dual    # 单进程双实例演示：inproc 无端口并行、独立停启、带在途调用的重启（约 4s，预算 80s）
 ```
 
-`npm run verify` 会自行拉起队列、缓存与多个工作进程，在临时数据目录里跑完四个场景并打印可读结果；结束时自动清理进程。
+`npm run verify` 会自行拉起队列、缓存与多个工作进程（HTTP 传输），在临时数据目录里跑完四个场景并打印可读结果；结束时自动清理进程。
 
-手动运行全套服务：
+`npm run demo:dual` 在**同一个 Node 进程**里通过 `inproc://` 传输启动两套完整的「队列 + 缓存 + worker」，**不监听任何 TCP 端口**，覆盖：相同请求 ID 的实例隔离、组件独立停启、带在途跨组件调用的重启（实例围栏保证迟到回包不能再写快照）、快照兼容与撤回续办。
+
+手动运行全套服务（HTTP，进程间）：
 
 ```bash
 npm run build && npm run fixtures
@@ -47,6 +50,26 @@ node dist/build.js --request <id> --cache-url http://127.0.0.1:7100
 | 构建读取 | `dist/build.js` | 只读客户端：取组清单并下载、校验全部层 |
 
 所有服务都通过 `--data-dir` 持久化到 JSON 快照（临时文件 + `fsync` + `rename` + 目录 `fsync` 原子替换），可在任意时刻被 `kill -9` 并独立重启。
+
+### 进程内（inproc）模式与实例围栏
+
+队列、缓存、worker 的全部业务逻辑都在传输中立的核心类里（`cache-core.ts`、`queue-core.ts`、`worker-core.ts`）。除了上面的 HTTP 入口，它们还可以注册为 `inproc://<name>` 服务，在同一 Node 进程内以普通异步函数调用通信，返回标准 `Response`，因此客户端代码在两种传输下完全一致：
+
+| | HTTP 模式 | 进程内模式 |
+| --- | --- | --- |
+| 入口 | `dist/queue-server.js` / `dist/cache-server.js` / `dist/worker.js` | `new QueueService/CacheService/Worker` + `publishService` |
+| URL | `http://127.0.0.1:7000` | `inproc://queue-a` |
+| TCP 端口 | 监听 | 不监听 |
+| 同进程多实例 | 需要多端口 | 按名字注册，任意多套 |
+
+每个状态实例构造时会对其数据目录取得一把**实例围栏（`lib/fence.ts`）**，保证：
+
+- **停机不等挂起调用**：`close()` 立即关闭围栏并注销端点，不等待任何在途的跨组件调用；迟到回包在服务入口被 `assertOpen()` 拒绝（503 `instance_closed`，可重试）。
+- **迟到回包不能写快照**：每次快照写入在原子 `rename` 前同步执行 `assertWritable()`，校验本实例仍是该目录的注册所有者。同一目录被新实例重新打开后，所有权转移，旧实例的迟到写入抛 `FenceRevokedError`，绝不会落盘。
+- **目录不可双开**：仍被存活实例持有的数据目录不能被第二个实例 claim，必须先停旧实例。
+- 两套实例各自持有独立围栏、状态与端点；即使收到相同请求 ID，层归属、进度、槽位、租约也完全互不干扰。
+
+`build.js` 与 `readGroup()` 同样接受 `inproc://` 的 `--cache-url`，构建侧读取路径不随传输变化。
 
 ---
 
@@ -181,23 +204,43 @@ node dist/build.js --request <id> [--cache-url http://127.0.0.1:7100]
 
 验证器在临时目录 `.verify-data/` 下运行，日志保留在 `run-*/logs/`，状态目录默认在退出时清理（`VERIFY_KEEP=1` 可保留）。
 
+### `npm run demo:dual`（单进程双实例，无端口）
+
+在一个 Node 进程内并行运行 A、B 两套完整预热栈（`inproc://queue-A|cache-A|queue-B|cache-B`），五个阶段共 48 项检查：
+
+| 阶段 | 覆盖点 |
+| --- | --- |
+| 双实例并行 | 相同请求 ID 各自独立创建（201/201）；层归属、进度、槽位、组互不干扰；跨实例组查询 409 |
+| 组件独立停启 | 分别重启 A 的缓存、队列、worker；B 全程存活并继续交付；seq 与已就绪状态从快照延续 |
+| 在途调用重启 | 准备中同时停掉 A 的队列+缓存并以同目录重开；旧实例入口拒绝迟到回包（503）；worker 自动重试，新实例接手交付 |
+| 围栏与快照 | 受控在途写入在 rename 前被围栏拦截（确定性 503，不落盘）；快照保持 version 1；目录不可双开；所有权随重开转移 |
+| 撤回续办 | 重启后接受撤回并执行到底（409 失读、独占层释放、共享层保留）；重启实例仍能交付新请求 |
+
+运行期数据在 `.verify-data/dual-*/`，默认退出清理（`DEMO_KEEP=1` 可保留）。整个演示不创建任何监听 socket。
+
 ---
 
 ## 源码结构
 
 ```
 src/
-  queue-server.ts       队列服务（HTTP + 持久化 + 调度 + 对账）
-  cache-server.ts       缓存服务（固定槽位 + 整组可见性 + 撤回）
-  worker.ts             工作进程（领取 → 准备 → 交付）
-  build.ts              构建侧 CLI
+  queue-core.ts         队列服务核心（持久化 + 调度 + 对账 + 围栏，传输中立）
+  cache-core.ts         缓存服务核心（固定槽位 + 整组可见性 + 撤回 + 围栏）
+  worker-core.ts        worker 核心（领取 → 准备 → 交付，传输中立）
+  queue-server.ts       队列 HTTP 入口（薄适配层，CLI 参数不变）
+  cache-server.ts       缓存 HTTP 入口（薄适配层，CLI 参数不变）
+  worker.ts             worker CLI（薄壳）
+  demo-dual.ts          单进程双实例 inproc 演示（npm run demo:dual）
+  build.ts              构建侧 CLI（支持 http:// 与 inproc://）
   make-fixtures.ts      夹具生成
-  verify.ts             端到端验证器
+  verify.ts             HTTP 端到端验证器
   lib/
-    store.ts            队列持久化快照（单写者、原子 fsync）
+    fence.ts            实例围栏：数据目录所有权 + 快照写入闸门
+    inproc.ts           进程内传输：inproc:// 注册与调用（无端口）
+    store.ts            队列持久化快照（单写者、原子 fsync、围栏闸门）
     types.ts            共享类型
-    build-reader.ts     构建读取（组清单 + 校验）
-    http-client.ts      带超时的远端调用
+    build-reader.ts     构建读取（组清单 + 校验，双传输）
+    http-client.ts      带超时的远端调用（自动分流 http/inproc）
     mutex.ts            串行化锁
-    util.ts             HTTP/文件/参数工具
+    util.ts             HTTP/文件/参数/服务消息工具
 ```

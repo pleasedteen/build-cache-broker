@@ -12,7 +12,8 @@
     "start:cache": "node dist/cache-server.js",
     "start:worker": "node dist/worker.js",
     "build:read": "node dist/build.js",
-    "verify": "npm run build && node dist/make-fixtures.js && node dist/verify.js"
+    "verify": "npm run build && node dist/make-fixtures.js && node dist/verify.js",
+    "demo:dual": "npm run build && node dist/make-fixtures.js && node dist/demo-dual.js"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

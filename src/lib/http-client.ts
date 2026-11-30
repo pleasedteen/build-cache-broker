@@ -1,4 +1,5 @@
 import { HttpError } from './util';
+import { isInprocUrl, localCall } from './inproc';
 
 export class RemoteError extends Error {
   constructor(
@@ -16,6 +17,14 @@ export async function remoteCall(
   init: RequestInit = {},
   timeoutMs = 1500,
 ): Promise<Response> {
+  if (isInprocUrl(url)) {
+    try {
+      return await localCall(url, init, timeoutMs);
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(503, 'service_unavailable', `inproc call failed: ${(err as Error).message}`);
+    }
+  }
   try {
     return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {

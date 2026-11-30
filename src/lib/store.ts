@@ -10,6 +10,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Mutex } from './mutex';
 import { atomicWriteJson, jsonLog } from './util';
+import type { Fence } from './fence';
 
 export type RequestState = 'pending' | 'preparing' | 'ready' | 'cancelling' | 'cancelled';
 
@@ -73,7 +74,11 @@ export class Store {
   private readonly listeners = new Set<StoreListener>();
   private readonly file: string;
 
-  constructor(private readonly dataDir: string) {
+  constructor(
+    private readonly dataDir: string,
+    /** Instance fence: a stopped/superseded queue must never write snapshots. */
+    private readonly fence?: Fence,
+  ) {
     this.file = join(dataDir, 'queue-state.json');
   }
 
@@ -113,11 +118,14 @@ export class Store {
   /** Serialized read-modify-write with an atomic, fsynced snapshot. */
   mutate<T>(fn: (draft: StateSnapshot) => T): Promise<T> {
     return this.lock.run(async () => {
+      // Reject late calls immediately; the same guard is repeated at the
+      // rename so ownership loss mid-mutation also blocks the write.
+      this.fence?.assertWritable();
       const prev = this.state;
       const draft = clone(prev);
       const result = fn(draft);
       draft.seq = prev.seq + 1;
-      await atomicWriteJson(this.file, draft);
+      await atomicWriteJson(this.file, draft, () => this.fence?.assertWritable());
       this.state = draft;
       this.emitChanges(prev, draft);
       return result;
