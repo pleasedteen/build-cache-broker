@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { TimelineGap } from './types';
 
 export function parseArgs(argv = process.argv.slice(2)): Record<string, string> {
   const out: Record<string, string> = {};
@@ -152,6 +153,22 @@ export function decodeSegment(value: string): string {
   } catch {
     throw new HttpError(400, 'bad_path', 'invalid URL encoding');
   }
+}
+
+/**
+ * Mark where a pruned timeline is missing entries. Sequence numbers are
+ * per-request monotonic and survive pruning, so any discontinuity against the
+ * expected 1..n run is a retention gap.
+ */
+export function timelineGaps(seqs: number[]): TimelineGap[] {
+  const sorted = [...seqs].sort((a, b) => a - b);
+  const gaps: TimelineGap[] = [];
+  let expect = 1;
+  for (const s of sorted) {
+    if (s > expect) gaps.push({ from: expect, to: s - 1 });
+    if (s >= expect) expect = s + 1;
+  }
+  return gaps;
 }
 
 export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {

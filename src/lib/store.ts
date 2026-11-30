@@ -9,6 +9,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Mutex } from './mutex';
+import type { QueueTimelineEntry } from './types';
 import { atomicWriteJson, jsonLog } from './util';
 
 export type RequestState = 'pending' | 'preparing' | 'ready' | 'cancelling' | 'cancelled';
@@ -51,6 +52,19 @@ export interface RequestRecord {
   /** Cache epoch observed when the group became readable. */
   cacheEpoch: string | null;
   history: HistoryEntry[];
+  /**
+   * Diagnostic timeline: queue-side lifecycle events and acknowledgments
+   * (claims, progress/finalize/release acks), correlated with cache-side
+   * effects by `opId`. Persisted with the snapshot; pruned per request by
+   * the configured retention.
+   */
+  timeline: QueueTimelineEntry[];
+  /** Last handed-out timeline sequence number (survives pruning). */
+  timelineSeq: number;
+  /** How many timeline entries retention has pruned so far. */
+  timelinePruned: number;
+  /** Idempotency key of the cache release for the ongoing cancellation. */
+  releaseOpId: string | null;
 }
 
 export interface StateSnapshot {
@@ -84,6 +98,13 @@ export class Store {
         const parsed = JSON.parse(raw) as StateSnapshot;
         if (parsed?.version !== 1 || typeof parsed.requests !== 'object') {
           throw new Error('unsupported queue snapshot format');
+        }
+        // Backfill fields introduced after the snapshot was written.
+        for (const req of Object.values(parsed.requests)) {
+          req.timeline ??= [];
+          req.timelineSeq ??= req.timeline.length;
+          req.timelinePruned ??= 0;
+          req.releaseOpId ??= null;
         }
         this.state = parsed;
         jsonLog('queue', 'state_loaded', {

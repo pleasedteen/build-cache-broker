@@ -19,10 +19,14 @@ import { randomUUID } from 'node:crypto';
 import { Mutex } from './lib/mutex';
 import { Store, type RequestState, type StateSnapshot, type RequestRecord } from './lib/store';
 import type {
+  CacheTimelineResponse,
   CacheUsage,
   CreateRequestInput,
   HistoryEntry,
   LayerView,
+  MergedTimelineEntry,
+  OperationCorrelation,
+  OperationStatus,
   RequestView,
 } from './lib/types';
 import {
@@ -38,6 +42,7 @@ import {
   sendError,
   sendJson,
   sleep,
+  timelineGaps,
 } from './lib/util';
 import { RemoteError, remoteJson } from './lib/http-client';
 
@@ -49,6 +54,8 @@ const port = argNumber(args, 'port', 7000);
 const host = argValue(args, 'host', '127.0.0.1');
 const fallbackCapacity = argNumber(args, 'capacity', 6);
 const defaultLeaseMs = argNumber(args, 'lease-ms', 4000);
+/** Max diagnostic-timeline entries kept per request on this side. */
+const timelineRetention = Math.max(1, argNumber(args, 'timeline-retention', 50));
 const maxLayers = 64;
 
 interface CacheInfo {
@@ -117,6 +124,52 @@ function pushHistory(req: RequestRecord, type: string, detail?: Record<string, u
   const entry: HistoryEntry = { at: new Date().toISOString(), type, ...(detail ? { detail } : {}) };
   req.history.push(entry);
   if (req.history.length > 60) req.history.splice(0, req.history.length - 60);
+}
+
+/**
+ * Append to the request's diagnostic timeline and enforce this side's
+ * retention. Sequence numbers keep increasing across pruning, so the merged
+ * view can mark exactly where entries are missing.
+ */
+function pushTimeline(
+  req: RequestRecord,
+  type: string,
+  meta: {
+    attempt?: number | null;
+    workerId?: string | null;
+    opId?: string | null;
+    key?: string | null;
+    detail?: Record<string, unknown>;
+  } = {},
+): void {
+  req.timelineSeq += 1;
+  req.timeline.push({
+    seq: req.timelineSeq,
+    at: new Date().toISOString(),
+    type,
+    attempt: meta.attempt ?? null,
+    workerId: meta.workerId ?? null,
+    opId: meta.opId ?? null,
+    key: meta.key ?? null,
+    ...(meta.detail ? { detail: meta.detail } : {}),
+  });
+  if (req.timeline.length > timelineRetention) {
+    const excess = req.timeline.length - timelineRetention;
+    req.timeline.splice(0, excess);
+    req.timelinePruned += excess;
+  }
+}
+
+/** Queue-side entries that acknowledge a cache-side effect. */
+const QUEUE_ACK_TYPES = new Set([
+  'progress_ack',
+  'finalize_ack',
+  'cancel_release_ack',
+  'finalize_rollback',
+]);
+
+function hasAck(req: RequestRecord, type: string, opId: string): boolean {
+  return req.timeline.some((e) => e.type === type && e.opId === opId);
 }
 
 function occupiedKeys(state: StateSnapshot, cacheKeys?: Set<string>): Set<string> {
@@ -210,11 +263,15 @@ async function fetchUsage(): Promise<CacheInfo | null> {
   }
 }
 
-async function cacheRelease(requestId: string): Promise<boolean> {
+async function cacheRelease(requestId: string, opId?: string | null): Promise<boolean> {
   try {
     await remoteJson(
       `${cacheUrl}/groups/${encodeURIComponent(requestId)}/release`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(opId ? { opId } : {}),
+      },
       1200,
     );
     return true;
@@ -235,11 +292,13 @@ async function expireLeases(): Promise<void> {
     for (const req of Object.values(draft.requests)) {
       if (req.state === 'preparing' && req.claim && req.claim.expiresAt <= now) {
         const previousWorker = req.claim.owner;
+        const previousAttempt = req.claim.attempt;
         req.state = 'pending';
         req.claim = null;
         req.error = 'lease_expired';
         req.updatedAt = new Date().toISOString();
         pushHistory(req, 'lease_expired', { previousWorker });
+        pushTimeline(req, 'lease_expired', { attempt: previousAttempt, workerId: previousWorker });
       }
     }
   });
@@ -386,6 +445,18 @@ async function claimNext(
           if (meta) live.prepared[key] = { size: meta.size, checksum: meta.checksum };
         }
         pushHistory(live, 'claimed', { workerId, attempt, resumed: Object.keys(live.prepared).length });
+        pushTimeline(live, 'claimed', {
+          workerId,
+          attempt,
+          detail: { resumed: Object.keys(live.prepared).length },
+        });
+        // Layers already in the cache (shared with another build, or staged
+        // by a previous claimer) are reused by this claim: record the hit so
+        // it is attributed to this request and claim attempt.
+        const reused = live.keys.filter((k) => usage.keys.has(k));
+        if (reused.length > 0) {
+          pushTimeline(live, 'cache_reused', { workerId, attempt, detail: { keys: reused } });
+        }
         return {
           id: live.id,
           keys: [...live.keys],
@@ -514,6 +585,10 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
           cancelledAt: null,
           cacheEpoch: null,
           history: [{ at: timestamp, type: 'created', detail: { keys } }],
+          timeline: [],
+          timelineSeq: 0,
+          timelinePruned: 0,
+          releaseOpId: null,
         };
         draft.requests[id] = rec;
         created = true;
@@ -572,31 +647,60 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
         token?: string;
         layers?: Array<{ key?: string; size?: number; checksum?: string }>;
         leaseMs?: number;
+        opId?: string;
       }>(req);
       const token = String(body.token ?? '');
       const leaseMs = clampLease(body.leaseMs);
-      const record = await store.mutate((draft) => {
+      const opId = typeof body.opId === 'string' && body.opId ? body.opId : null;
+      const reported = (body.layers ?? [])
+        .map((l) => ({
+          key: String(l.key ?? ''),
+          size: typeof l.size === 'number' ? l.size : 0,
+          checksum: typeof l.checksum === 'string' ? l.checksum : '',
+        }))
+        .filter((l) => l.key);
+      const outcome = await store.mutate((draft) => {
         const live = findRequest(draft, id);
+        // A retried report (its first acknowledgement was lost) replays the
+        // recorded state instead of recording a second acknowledgment.
+        if (opId && hasAck(live, 'progress_ack', opId)) {
+          return { replayed: true as const, live };
+        }
         assertActiveClaim(live, token, now);
-        for (const layer of body.layers ?? []) {
-          const key = String(layer.key ?? '');
-          if (!live.keys.includes(key)) continue;
-          live.prepared[key] = {
-            size: typeof layer.size === 'number' ? layer.size : 0,
-            checksum: typeof layer.checksum === 'string' ? layer.checksum : '',
-          };
+        for (const layer of reported) {
+          if (!live.keys.includes(layer.key)) continue;
+          live.prepared[layer.key] = { size: layer.size, checksum: layer.checksum };
         }
         live.claim!.expiresAt = Date.now() + leaseMs;
         live.updatedAt = new Date().toISOString();
-        return live;
+        const accepted = reported.filter((l) => live.keys.includes(l.key));
+        if (accepted.length > 0) {
+          pushTimeline(live, 'progress_ack', {
+            attempt: live.claim!.attempt,
+            workerId: live.claim!.owner,
+            opId,
+            key: accepted[0].key,
+            detail: {
+              layers: accepted.map((l) => l.key),
+              size: accepted[0].size,
+              checksum: accepted[0].checksum,
+            },
+          });
+        }
+        return { replayed: false as const, live };
       });
-      return sendJson(res, 200, { ok: true, request: view(record) });
+      return sendJson(res, 200, { ok: true, replayed: outcome.replayed, request: view(outcome.live) });
     }
 
     if (parts.length === 3 && action === 'finalize' && method === 'POST') {
-      const body = await readJson<{ token?: string }>(req);
+      const body = await readJson<{ token?: string; opId?: string }>(req);
       const token = String(body.token ?? '');
-      return finalizeRequest(id, token, res);
+      const opId = typeof body.opId === 'string' && body.opId ? body.opId : null;
+      return finalizeRequest(id, token, opId, res);
+    }
+
+    if (parts.length === 3 && action === 'timeline' && method === 'GET') {
+      return requestTimeline(id, res);
     }
   }
 
@@ -634,11 +738,23 @@ function assertActiveClaim(record: RequestRecord, token: string, now: number): v
   }
 }
 
-async function finalizeRequest(id: string, token: string, res: ServerResponse): Promise<void> {
+async function finalizeRequest(
+  id: string,
+  token: string,
+  opId: string | null,
+  res: ServerResponse,
+): Promise<void> {
   // Validate before touching the cache; only the current lease holder may try.
   const pre = store.snapshot().requests[id];
   if (!pre) throw new HttpError(404, 'request_not_found', `request ${id} not found`);
+  if (opId && hasAck(pre, 'finalize_ack', opId)) {
+    // This finalize already landed; the caller just never received the
+    // acknowledgement. Replay the recorded outcome.
+    return sendJson(res, 200, { ok: true, replayed: true, request: view(pre) });
+  }
   assertActiveClaim(pre, token, Date.now());
+  const attempt = pre.claim!.attempt;
+  const workerId = pre.claim!.owner;
 
   try {
     await remoteJson(
@@ -646,7 +762,9 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ keys: pre.keys }),
+        // The opId travels with the operation so the cache records its effect
+        // under the same idempotency key the queue records its ack under.
+        body: JSON.stringify({ keys: pre.keys, ...(opId ? { opId } : {}), attempt, workerId }),
       },
       2500,
     );
@@ -667,6 +785,10 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
   let claimLost: HttpError | null = null;
   const updated = await store.mutate((draft) => {
     const live = findRequest(draft, id);
+    // A concurrent retry with the same opId may have landed first.
+    if (opId && hasAck(live, 'finalize_ack', opId)) {
+      return { replayed: true as const, live };
+    }
     // A cancellation or lease takeover may have raced with the cache call.
     try {
       assertActiveClaim(live, token, Date.now());
@@ -684,7 +806,13 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
       live.prepared[key] ??= { size: 0, checksum: '' };
     }
     pushHistory(live, 'finalized', { cacheEpoch: live.cacheEpoch });
-    return live;
+    pushTimeline(live, 'finalize_ack', {
+      attempt,
+      workerId,
+      opId,
+      detail: { cacheEpoch: live.cacheEpoch },
+    });
+    return { replayed: false as const, live };
   });
 
   if (!updated) {
@@ -696,13 +824,27 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
     //     the identical content, so deleting the group would only hurt.
     const live = store.snapshot().requests[id];
     if (!live || live.state === 'pending' || live.state === 'cancelling' || live.state === 'cancelled') {
-      await cacheRelease(id);
+      const rollbackOpId = `rollback:${opId ?? randomUUID()}`;
+      const released = await cacheRelease(id, rollbackOpId);
+      if (released) {
+        await store.mutate((draft) => {
+          const cur = draft.requests[id];
+          if (!cur) return;
+          pushTimeline(cur, 'finalize_rollback', {
+            opId: rollbackOpId,
+            detail: { finalizeOpId: opId },
+          });
+        });
+      }
     }
     throw claimLost ?? new HttpError(409, 'stale_claim', 'lease lost during finalize');
   }
 
-  jsonLog('queue', 'request_ready', { id, layers: updated.keys.length });
-  sendJson(res, 200, { ok: true, request: view(updated) });
+  if (updated.replayed) {
+    return sendJson(res, 200, { ok: true, replayed: true, request: view(updated.live) });
+  }
+  jsonLog('queue', 'request_ready', { id, layers: updated.live.keys.length });
+  sendJson(res, 200, { ok: true, request: view(updated.live) });
 }
 
 async function cancelRequest(id: string, res: ServerResponse): Promise<void> {
@@ -720,7 +862,11 @@ async function cancelRequest(id: string, res: ServerResponse): Promise<void> {
     live.updatedAt = live.cancelRequestedAt;
     // Revoke any lease immediately: the current worker must stop delivering.
     live.claim = null;
+    // One idempotency key for the whole cancellation: every release call for
+    // it (now, after a restart, in the reconciler) replays the same effect.
+    live.releaseOpId ??= `rel-${id}-${randomUUID().slice(0, 8)}`;
     pushHistory(live, 'cancel_requested');
+    pushTimeline(live, 'cancel_requested', { detail: { releaseOpId: live.releaseOpId } });
     changed = true;
     return live;
   });
@@ -736,6 +882,116 @@ async function cancelRequest(id: string, res: ServerResponse): Promise<void> {
     request: view(record),
     cacheReachable: reachable,
     alreadyCancelled: already,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic timeline
+// ---------------------------------------------------------------------------
+
+/**
+ * Merged per-request view: this side's persisted claims/acknowledgments plus
+ * the cache side's persisted effects, correlated by operation id. Works with
+ * the cache offline — queue-acknowledged records are still returned, marked
+ * as not cross-checkable right now.
+ */
+async function requestTimeline(id: string, res: ServerResponse): Promise<void> {
+  const state = store.snapshot();
+  const record = state.requests[id];
+  if (!record) throw new HttpError(404, 'request_not_found', `request ${id} not found`);
+
+  let cacheSide: CacheTimelineResponse | null = null;
+  try {
+    cacheSide = await remoteJson<CacheTimelineResponse>(
+      `${cacheUrl}/timeline/${encodeURIComponent(id)}`,
+      {},
+      1200,
+    );
+  } catch {
+    cacheSide = null;
+  }
+
+  const queueEntries = record.timeline;
+  const cacheEntries = cacheSide?.entries ?? [];
+  const queuePruned = record.timelinePruned;
+  const cachePruned = cacheSide?.pruned ?? 0;
+
+  // Correlate operations by their shared idempotency key.
+  const ops = new Map<string, OperationCorrelation>();
+  const opFor = (opId: string): OperationCorrelation => {
+    let op = ops.get(opId);
+    if (!op) {
+      op = { opId, attempt: null, key: null, queue: null, cache: null, status: 'confirmed' };
+      ops.set(opId, op);
+    }
+    return op;
+  };
+  for (const e of queueEntries) {
+    if (!e.opId || !QUEUE_ACK_TYPES.has(e.type)) continue;
+    const op = opFor(e.opId);
+    op.queue = { seq: e.seq, at: e.at, type: e.type };
+    op.attempt ??= e.attempt;
+    op.key ??= e.key;
+  }
+  for (const e of cacheEntries) {
+    if (!e.opId) continue;
+    const op = opFor(e.opId);
+    op.cache = { seq: e.seq, at: e.at, type: e.type };
+    op.attempt ??= e.attempt;
+    op.key ??= e.key;
+  }
+  for (const op of ops.values()) {
+    if (op.queue && op.cache) op.status = 'confirmed';
+    else if (op.cache) op.status = queuePruned > 0 ? 'cache_only_queue_pruned' : 'cache_effect_only';
+    else if (!cacheSide) op.status = 'ack_only_unverified';
+    else op.status = cachePruned > 0 ? 'ack_only_cache_pruned' : 'ack_only_missing';
+  }
+  const statusOf = new Map([...ops.values()].map((o) => [o.opId, o.status] as const));
+
+  const toMerged = (source: 'queue' | 'cache') => (e: (typeof queueEntries)[number]): MergedTimelineEntry => ({
+    source,
+    seq: e.seq,
+    at: e.at,
+    type: e.type,
+    attempt: e.attempt,
+    workerId: e.workerId,
+    opId: e.opId,
+    key: e.key,
+    ...(e.detail ? { detail: e.detail } : {}),
+    correlation: e.opId ? statusOf.get(e.opId) ?? null : null,
+  });
+  const entries: MergedTimelineEntry[] = [
+    ...queueEntries.map(toMerged('queue')),
+    ...cacheEntries.map(toMerged('cache')),
+  ].sort((a, b) => {
+    const byTime = a.at.localeCompare(b.at);
+    if (byTime !== 0) return byTime;
+    if (a.source !== b.source) return a.source === 'cache' ? -1 : 1;
+    return a.seq - b.seq;
+  });
+
+  const unverifiedCacheRecords = cacheSide
+    ? []
+    : queueEntries
+        .filter((e) => e.opId && QUEUE_ACK_TYPES.has(e.type))
+        .map((e) => ({ opId: e.opId, key: e.key, type: e.type, seq: e.seq }));
+
+  sendJson(res, 200, {
+    requestId: id,
+    state: record.state,
+    generatedAt: new Date().toISOString(),
+    cache: { reachable: cacheSide !== null, epoch: cacheSide?.epoch ?? null, url: cacheUrl },
+    retention: { queue: timelineRetention, cache: cacheSide?.retention ?? null },
+    pruned: { queue: queuePruned, cache: cacheSide ? cacheSide.pruned : null },
+    gaps: {
+      queue: timelineGaps(queueEntries.map((e) => e.seq)),
+      cache: cacheSide ? cacheSide.gaps : null,
+    },
+    entries,
+    operations: [...ops.values()].sort(
+      (a, b) => (a.queue?.seq ?? a.cache?.seq ?? 0) - (b.queue?.seq ?? b.cache?.seq ?? 0),
+    ),
+    unverifiedCacheRecords,
   });
 }
 
@@ -772,6 +1028,7 @@ async function reconcileOnce(): Promise<void> {
           live.error = 'cache_group_lost';
           live.updatedAt = new Date().toISOString();
           pushHistory(live, 'cache_group_lost');
+          pushTimeline(live, 'cache_group_lost');
         }
       });
     }
@@ -780,7 +1037,7 @@ async function reconcileOnce(): Promise<void> {
     // was unreachable.
     for (const req of Object.values(state.requests)) {
       if (req.state !== 'cancelling') continue;
-      const released = await cacheRelease(req.id);
+      const released = await cacheRelease(req.id, req.releaseOpId);
       if (!released) continue;
       await store.mutate((draft) => {
         const live = draft.requests[req.id];
@@ -790,6 +1047,8 @@ async function reconcileOnce(): Promise<void> {
         live.updatedAt = live.cancelledAt;
         live.claim = null;
         pushHistory(live, 'cancelled');
+        pushTimeline(live, 'cancel_release_ack', { opId: live.releaseOpId });
+        pushTimeline(live, 'cancelled');
       });
       jsonLog('queue', 'request_cancelled', { id: req.id });
     }
@@ -803,7 +1062,7 @@ async function reconcileOnce(): Promise<void> {
         for (const req of cancelled) {
           const hasGroup = fresh.groups.has(req.id);
           const staged = [...fresh.stagedBy.values()].some((ids) => ids.includes(req.id));
-          if (hasGroup || staged) await cacheRelease(req.id);
+          if (hasGroup || staged) await cacheRelease(req.id, req.releaseOpId);
         }
       }
     }

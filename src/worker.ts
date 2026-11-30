@@ -190,6 +190,13 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
   jsonLog(workerId, 'claimed', { request: id, todo: todo.length, attempt: grant.attempt });
   if (todo.length > 0) await renew();
 
+  // One idempotency key per logical operation, stable across retries: the
+  // cache records its effect under it, the queue records its acknowledgment
+  // under it, and a retry after a lost response replays instead of doubling.
+  const opPrefix = `${workerId}:${id}:a${grant.attempt}`;
+  const layerOpId = (key: string) => `${opPrefix}:layer:${key}`;
+  const finalizeOpId = `${opPrefix}:finalize`;
+
   try {
     for (const key of todo) {
       if (prepareMs > 0) await simulateWork(prepareMs);
@@ -197,10 +204,17 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
 
       if (schedulerNow() > renewedAt + leaseMs / 2) await renew();
 
+      const opId = layerOpId(key);
+      const writeParams = new URLSearchParams({
+        requestId: id,
+        opId,
+        attempt: String(grant.attempt),
+        workerId,
+      });
       const written = await must(
         () =>
-          cache<{ size: number; checksum: string; deduplicated?: boolean }>(
-            `/layers/${encodeURIComponent(key)}?requestId=${encodeURIComponent(id)}`,
+          cache<{ size: number; checksum: string; deduplicated?: boolean; replayed?: boolean }>(
+            `/layers/${encodeURIComponent(key)}?${writeParams}`,
             { method: 'PUT', body: content.bytes, headers: { 'content-type': 'application/octet-stream' } },
             5000,
           ),
@@ -216,6 +230,7 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
             body: JSON.stringify({
               token: grant.token,
               leaseMs,
+              opId,
               layers: [{ key, size: written.size, checksum: written.checksum }],
             }),
           }),
@@ -230,7 +245,7 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
         queue<{ request: { state: string } }>(`/requests/${encodeURIComponent(id)}/finalize`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ token: grant.token }),
+          body: JSON.stringify({ token: grant.token, opId: finalizeOpId }),
         }),
       'finalize',
       deadline,

@@ -21,7 +21,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Mutex } from './lib/mutex';
-import type { CacheUsage } from './lib/types';
+import type { CacheTimelineEntry, CacheTimelineType, CacheUsage } from './lib/types';
 import {
   argNumber,
   argValue,
@@ -36,6 +36,7 @@ import {
   sendError,
   sendJson,
   sha256,
+  timelineGaps,
 } from './lib/util';
 
 interface StoredLayer {
@@ -53,6 +54,17 @@ interface GroupRecord {
   committedAt: string;
 }
 
+/** A previously applied operation, replayable after a lost response. */
+interface CacheOpRecord {
+  opId: string;
+  requestId: string;
+  /** Timeline sequence of the effect this operation recorded. */
+  seq: number;
+  type: CacheTimelineType;
+  /** The exact success body to return on a retry. */
+  result: Record<string, unknown>;
+}
+
 interface CacheState {
   version: 1;
   capacity: number;
@@ -61,6 +73,19 @@ interface CacheState {
   groups: Record<string, GroupRecord>;
   /** requestId -> keys staged by that request but not yet finalized. */
   staging: Record<string, { keys: string[] }>;
+  /**
+   * Per-request diagnostic timeline of the effects this service actually
+   * applied (staging, sharing, publishing, release). Persisted so the
+   * effects stay traceable across restarts — even when the response that
+   * acknowledged them was lost on the wire.
+   */
+  timeline: Record<string, CacheTimelineEntry[]>;
+  /** Last handed-out timeline sequence per request (survives pruning). */
+  timelineSeq: Record<string, number>;
+  /** How many timeline entries retention has pruned per request. */
+  timelinePruned: Record<string, number>;
+  /** Applied operations by idempotency key (`opId`). */
+  ops: Record<string, CacheOpRecord>;
 }
 
 const args = parseArgs();
@@ -68,6 +93,10 @@ const dataDir = argValue(args, 'data-dir', join(process.cwd(), '.data', 'cache')
 const port = argNumber(args, 'port', 7100);
 const host = argValue(args, 'host', '127.0.0.1');
 const capacity = argNumber(args, 'capacity', 8);
+/** Max timeline entries kept per request on this side. */
+const timelineRetention = Math.max(1, argNumber(args, 'timeline-retention', 50));
+/** Test-only: enables /fault/inject to drop responses after persisting. */
+const faultInjection = argValue(args, 'fault-injection', 'false') === 'true';
 
 const stateFile = join(dataDir, 'cache-state.json');
 const lock = new Mutex();
@@ -83,14 +112,31 @@ async function load(): Promise<void> {
     const parsed = JSON.parse(await readFile(stateFile, 'utf8')) as CacheState;
     if (parsed.version !== 1) throw new Error('unsupported cache snapshot');
     state = parsed;
+    // Backfill fields introduced after the snapshot was written.
+    state.timeline ??= {};
+    state.timelineSeq ??= {};
+    state.timelinePruned ??= {};
+    state.ops ??= {};
     jsonLog('cache', 'state_loaded', {
       slots: Object.keys(state.slots).length,
       groups: Object.keys(state.groups).length,
       staging: Object.keys(state.staging).length,
+      timelineRequests: Object.keys(state.timeline).length,
     });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    state = { version: 1, capacity, epoch: '', slots: {}, groups: {}, staging: {} };
+    state = {
+      version: 1,
+      capacity,
+      epoch: '',
+      slots: {},
+      groups: {},
+      staging: {},
+      timeline: {},
+      timelineSeq: {},
+      timelinePruned: {},
+      ops: {},
+    };
   }
   state.capacity = capacity;
   state.epoch = newEpoch();
@@ -100,6 +146,7 @@ async function load(): Promise<void> {
   jsonLog('cache', 'started', {
     epoch: state.epoch,
     capacity,
+    timelineRetention,
     slotsUsed: Object.keys(state.slots).length,
     groups: Object.keys(state.groups).length,
   });
@@ -107,6 +154,96 @@ async function load(): Promise<void> {
 
 async function persist(): Promise<void> {
   await atomicWriteJson(stateFile, state);
+}
+
+/**
+ * Append an applied effect to the request's timeline and enforce retention.
+ * The sequence number keeps increasing across pruning, so consumers can see
+ * exactly where entries are missing.
+ */
+function recordEffect(
+  requestId: string,
+  type: CacheTimelineType,
+  meta: {
+    attempt: number | null;
+    workerId: string | null;
+    opId: string | null;
+    key?: string | null;
+    detail?: Record<string, unknown>;
+  },
+): CacheTimelineEntry {
+  const seq = (state.timelineSeq[requestId] ?? 0) + 1;
+  state.timelineSeq[requestId] = seq;
+  const entry: CacheTimelineEntry = {
+    seq,
+    at: new Date().toISOString(),
+    type,
+    requestId,
+    attempt: meta.attempt,
+    workerId: meta.workerId,
+    opId: meta.opId,
+    key: meta.key ?? null,
+    ...(meta.detail ? { detail: meta.detail } : {}),
+  };
+  const list = (state.timeline[requestId] ??= []);
+  list.push(entry);
+  const excess = list.length - timelineRetention;
+  if (excess > 0) {
+    const removed = list.splice(0, excess);
+    state.timelinePruned[requestId] = (state.timelinePruned[requestId] ?? 0) + removed.length;
+    // Operation records whose effect was pruned can no longer be replayed or
+    // cross-checked; drop them with the same cut.
+    const maxRemovedSeq = removed[removed.length - 1].seq;
+    for (const [opId, op] of Object.entries(state.ops)) {
+      if (op.requestId === requestId && op.seq <= maxRemovedSeq) delete state.ops[opId];
+    }
+  }
+  return entry;
+}
+
+/** Look up a previously applied operation by its idempotency key. */
+function replayOp(opId: string | null): CacheOpRecord | null {
+  if (!opId) return null;
+  return state.ops[opId] ?? null;
+}
+
+function rememberOp(requestId: string, entry: CacheTimelineEntry, result: Record<string, unknown>): void {
+  if (!entry.opId) return;
+  state.ops[entry.opId] = {
+    opId: entry.opId,
+    requestId,
+    seq: entry.seq,
+    type: entry.type,
+    result,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection (test-only, requires --fault-injection)
+// ---------------------------------------------------------------------------
+
+interface DropRule {
+  method: string;
+  match: string;
+  times: number;
+}
+
+const dropRules: DropRule[] = [];
+
+/**
+ * If a drop rule matches this request, consume it: the handler still runs and
+ * persists, but the response is never sent (the socket is destroyed), so the
+ * client observes a lost acknowledgement while the effect survives on disk.
+ */
+function consumeDrop(method: string, pathname: string): boolean {
+  if (!faultInjection) return false;
+  for (const rule of dropRules) {
+    if (rule.times > 0 && rule.method === method && pathname.includes(rule.match)) {
+      rule.times -= 1;
+      return true;
+    }
+  }
+  return false;
 }
 
 function stageKey(requestId: string, key: string): void {
@@ -165,6 +302,21 @@ function manifestFor(requestId: string, group: GroupRecord) {
 }
 
 const server = createServer((req, res) => {
+  let pathname = '/';
+  try {
+    pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+  } catch {
+    /* malformed URL: let the router produce the error */
+  }
+  if (consumeDrop(req.method ?? 'GET', pathname)) {
+    // Swallow the response: the effect has been applied and persisted by the
+    // handler, but the client sees a reset connection (a lost packet).
+    res.writeHead = (() => res) as unknown as typeof res.writeHead;
+    res.end = (() => {
+      req.socket.destroy();
+      return res;
+    }) as unknown as typeof res.end;
+  }
   route(req, res).catch((err) => {
     if (!(err instanceof HttpError)) {
       jsonLog('cache', 'error', {
@@ -200,9 +352,42 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
       return handleLayer(parts.slice(1), url, method, req, res);
     case 'groups':
       return handleGroup(parts.slice(1), method, req, res);
+    case 'timeline':
+      if (parts.length === 2 && method === 'GET') {
+        const requestId = decodeSegment(parts[1]);
+        const entries = state.timeline[requestId] ?? [];
+        return sendJson(res, 200, {
+          requestId,
+          epoch: state.epoch,
+          retention: timelineRetention,
+          kept: entries.length,
+          pruned: state.timelinePruned[requestId] ?? 0,
+          maxSeq: state.timelineSeq[requestId] ?? 0,
+          entries,
+          gaps: timelineGaps(entries.map((e) => e.seq)),
+        });
+      }
+      break;
+    case 'fault':
+      if (!faultInjection) break;
+      if (parts.length === 1 && method === 'GET') {
+        return sendJson(res, 200, { drops: dropRules });
+      }
+      if (parts.length === 2 && parts[1] === 'inject' && method === 'POST') {
+        const body = await readJson<{ drops?: Array<Partial<DropRule>> }>(req);
+        dropRules.length = 0;
+        for (const d of body.drops ?? []) {
+          if (!d || typeof d.method !== 'string' || typeof d.match !== 'string') continue;
+          const times = Math.max(0, Math.min(10, Math.floor(Number(d.times) || 0)));
+          if (times > 0) dropRules.push({ method: d.method.toUpperCase(), match: d.match, times });
+        }
+        return sendJson(res, 200, { ok: true, drops: dropRules });
+      }
+      break;
     default:
       throw new HttpError(404, 'not_found', `unknown path ${url.pathname}`);
   }
+  throw new HttpError(404, 'not_found', `unknown path ${url.pathname}`);
 }
 
 async function handleLayer(
@@ -251,9 +436,24 @@ async function handleLayer(
   if (parts.length === 1 && (method === 'PUT' || method === 'POST')) {
     const key = decodeSegment(parts[0]);
     const requestId = url.searchParams.get('requestId') ?? req.headers['x-request-id'];
+    const opId = url.searchParams.get('opId');
+    const attemptParam = url.searchParams.get('attempt');
+    const attemptNum = attemptParam === null ? NaN : Number(attemptParam);
+    const attempt = Number.isInteger(attemptNum) ? attemptNum : null;
+    const workerParam = url.searchParams.get('workerId');
+    const workerId = workerParam && workerParam.length > 0 ? workerParam : null;
     const body = await readRaw(req, 32_000_000);
     const checksum = sha256(body);
+    const attributedTo = typeof requestId === 'string' && requestId ? requestId : null;
     return lock.run(async () => {
+      // Idempotent replay: this operation was applied and persisted earlier,
+      // but its acknowledgement may never have reached the caller. Return the
+      // recorded outcome; do not record a second effect.
+      const previous = replayOp(opId);
+      if (previous) {
+        sendJson(res, 200, { ...previous.result, replayed: true });
+        return;
+      }
       let deduplicated = false;
       if (state.slots[key]) {
         if (state.slots[key].checksum !== checksum) {
@@ -281,16 +481,8 @@ async function handleLayer(
           createdAt: new Date().toISOString(),
         };
       }
-      if (typeof requestId === 'string' && requestId) stageKey(requestId, key);
-      await persist();
-      if (!deduplicated) {
-        jsonLog('cache', 'layer_staged', {
-          key,
-          requestId: requestId ?? null,
-          slotsUsed: Object.keys(state.slots).length,
-        });
-      }
-      sendJson(res, deduplicated ? 200 : 201, {
+      if (attributedTo) stageKey(attributedTo, key);
+      const result = {
         ok: true,
         key,
         size: state.slots[key].size,
@@ -299,7 +491,29 @@ async function handleLayer(
         slotsUsed: Object.keys(state.slots).length,
         capacity: state.capacity,
         deduplicated,
-      });
+      };
+      if (attributedTo) {
+        // A deduplicated write is still an effect worth diagnosing: the layer
+        // was shared with whoever staged it first, attributed to *this*
+        // request and claim attempt.
+        const entry = recordEffect(attributedTo, deduplicated ? 'layer_shared' : 'layer_staged', {
+          attempt,
+          workerId,
+          opId: opId || null,
+          key,
+          detail: { size: result.size, checksum, deduplicated },
+        });
+        rememberOp(attributedTo, entry, result);
+      }
+      await persist();
+      if (!deduplicated) {
+        jsonLog('cache', 'layer_staged', {
+          key,
+          requestId: requestId ?? null,
+          slotsUsed: Object.keys(state.slots).length,
+        });
+      }
+      sendJson(res, deduplicated ? 200 : 201, result);
     });
   }
 
@@ -364,10 +578,19 @@ async function handleGroup(
   }
 
   if (parts.length === 2 && action === 'finalize' && method === 'POST') {
-    const body = await readJson<{ keys?: string[] }>(req);
+    const body = await readJson<{ keys?: string[]; opId?: string; attempt?: number; workerId?: string }>(req);
     const keys = [...new Set((body.keys ?? []).map(String))];
     if (keys.length === 0) throw new HttpError(400, 'keys_required', 'keys must be non-empty');
+    const opId = typeof body.opId === 'string' && body.opId ? body.opId : null;
+    const attempt =
+      typeof body.attempt === 'number' && Number.isInteger(body.attempt) ? body.attempt : null;
+    const workerId = typeof body.workerId === 'string' && body.workerId ? body.workerId : null;
     return lock.run(async () => {
+      const previous = replayOp(opId);
+      if (previous) {
+        sendJson(res, 200, { ...previous.result, replayed: true });
+        return;
+      }
       const missing = keys.filter((k) => !state.slots[k]);
       if (missing.length > 0) {
         throw new HttpError(409, 'layers_missing', 'every layer must exist before finalize', {
@@ -381,24 +604,60 @@ async function handleGroup(
         committedAt: existing?.committedAt ?? new Date().toISOString(),
       };
       delete state.staging[requestId];
-      await persist();
-      jsonLog('cache', 'group_finalized', { requestId, keys });
-      sendJson(res, 200, {
+      const entry = recordEffect(requestId, 'group_published', {
+        attempt,
+        workerId,
+        opId,
+        detail: { keys, epoch: state.groups[requestId].epoch },
+      });
+      const result = {
         ok: true,
         requestId,
         keys,
         epoch: state.groups[requestId].epoch,
         slotsUsed: Object.keys(state.slots).length,
-      });
+      };
+      rememberOp(requestId, entry, result);
+      await persist();
+      jsonLog('cache', 'group_finalized', { requestId, keys });
+      sendJson(res, 200, result);
     });
   }
 
   if (parts.length === 2 && action === 'release' && method === 'POST') {
+    const body = await readJson<{ opId?: string }>(req);
+    const opId = typeof body.opId === 'string' && body.opId ? body.opId : null;
     return lock.run(async () => {
+      const previous = replayOp(opId);
+      if (previous) {
+        sendJson(res, 200, { ...previous.result, replayed: true });
+        return;
+      }
       const group = state.groups[requestId];
       const staged = state.staging[requestId];
       if (!group && !staged) {
-        sendJson(res, 200, { ok: true, requestId, released: false, alreadyAbsent: true });
+        const result = {
+          ok: true,
+          requestId,
+          released: false,
+          alreadyAbsent: true,
+          freed: [] as string[],
+          shared: [] as string[],
+        };
+        // With an opId the caller wants this recorded once (so its own
+        // acknowledgment has a counterpart); without one, stay silent so
+        // repeated reconciliation sweeps do not spam the timeline.
+        if (opId) {
+          const entry = recordEffect(requestId, 'group_released', {
+            attempt: null,
+            workerId: null,
+            opId,
+            detail: { freed: [], shared: [], alreadyAbsent: true },
+          });
+          rememberOp(requestId, entry, result);
+          await persist();
+        }
+        sendJson(res, 200, result);
         return;
       }
       const candidates = new Set<string>([...(group?.keys ?? []), ...(staged?.keys ?? [])]);
@@ -413,16 +672,24 @@ async function handleGroup(
           freed.push(key);
         }
       }
-      await persist();
-      jsonLog('cache', 'group_released', { requestId, freed, shared });
-      sendJson(res, 200, {
+      const entry = recordEffect(requestId, 'group_released', {
+        attempt: null,
+        workerId: null,
+        opId,
+        detail: { freed, shared },
+      });
+      const result = {
         ok: true,
         requestId,
         released: true,
         freed,
         shared,
         slotsUsed: Object.keys(state.slots).length,
-      });
+      };
+      rememberOp(requestId, entry, result);
+      await persist();
+      jsonLog('cache', 'group_released', { requestId, freed, shared });
+      sendJson(res, 200, result);
     });
   }
 
