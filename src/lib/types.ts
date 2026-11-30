@@ -111,5 +111,8 @@ export interface CacheUsage {
     groups: string[];
     stagedBy: string[];
   }>;
+  /** Committed (readable) groups. */
   groups: string[];
+  /** Groups whose finalize succeeded but whose commit (visibility) is still pending. */
+  pendingGroups: string[];
 }

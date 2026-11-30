@@ -18,7 +18,7 @@
  * Worker lifetimes are scenario-scoped so each assertion has exactly one
  * possible actor. Everything runs under a hard 80 s budget (deps excluded).
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -54,11 +54,11 @@ let queueProc: Proc;
 let cacheProc: Proc;
 let scenarioWorkers: Proc[] = [];
 
-function launch(name: string, script: string, args: string[]): Proc {
+function launch(name: string, script: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}): Proc {
   const out = createWriteStream(join(LOG_DIR, `${name}.log`), { flags: 'a' });
   const child = spawn(process.execPath, [join(__dirname, script), ...args], {
     cwd: PROJECT_ROOT,
-    env: process.env,
+    env: { ...process.env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout?.pipe(out);
@@ -70,7 +70,7 @@ function launch(name: string, script: string, args: string[]): Proc {
   return proc;
 }
 
-function launchQueue(tag: string): Proc {
+function launchQueue(tag: string, extraEnv: NodeJS.ProcessEnv = {}): Proc {
   return launch(tag, 'queue-server.js', [
     '--port', String(QUEUE_PORT),
     '--capacity', String(CAPACITY),
@@ -78,7 +78,7 @@ function launchQueue(tag: string): Proc {
     '--data-dir', join(RUN_DIR, 'queue'),
     '--fixture-dir', join(PROJECT_ROOT, 'fixtures'),
     '--lease-ms', String(LEASE_MS),
-  ]);
+  ], extraEnv);
 }
 
 function launchCache(tag: string): Proc {
@@ -408,15 +408,59 @@ async function fixtureLayer(key: string): Promise<FixtureLayer> {
   return { key, bytes: await readFile(join(PROJECT_ROOT, 'fixtures', entry.file)), checksum: entry.checksum };
 }
 
-/** Stage a layer directly in the cache, attributed to a request, without a worker. */
-async function stageLayer(requestId: string, layer: FixtureLayer): Promise<void> {
-  const res = await fetch(`${CACHE_URL}/layers/${encodeURIComponent(layer.key)}?requestId=${encodeURIComponent(requestId)}`, {
-    method: 'PUT',
-    body: layer.bytes,
-    headers: { 'content-type': 'application/octet-stream' },
-    signal: AbortSignal.timeout(3000),
-  });
+/**
+ * Stage a layer directly in the cache, attributed to a request, without a
+ * worker. The cache fences every write on a registered lease, so first claim
+ * the request (short lease) and use that token — exactly what a worker does.
+ */
+async function claimToken(requestId: string, workerId = 'verifier-stager', leaseMs = 60_000): Promise<string> {
+  const res = await q<{ claim: { token: string } | null; reason?: string; detail?: unknown; capacity?: unknown }>(
+    'POST',
+    `/requests/${encodeURIComponent(requestId)}/claim`,
+    { workerId, leaseMs },
+  );
+  if (!res.body.claim) {
+    throw new Error(
+      `claim ${requestId} failed: ${res.body.reason} ${JSON.stringify(res.body.detail ?? res.body.capacity ?? {})}`,
+    );
+  }
+  return res.body.claim.token;
+}
+
+async function stageLayer(requestId: string, layer: FixtureLayer, token?: string): Promise<string> {
+  const claimTokenValue = token ?? (await claimToken(requestId));
+  const res = await fetch(
+    `${CACHE_URL}/layers/${encodeURIComponent(layer.key)}?requestId=${encodeURIComponent(requestId)}` +
+      `&token=${encodeURIComponent(claimTokenValue)}`,
+    {
+      method: 'PUT',
+      body: layer.bytes,
+      headers: { 'content-type': 'application/octet-stream' },
+      signal: AbortSignal.timeout(3000),
+    },
+  );
   if (!res.ok) throw new Error(`staging ${layer.key} failed: ${res.status} ${await res.text()}`);
+  return claimTokenValue;
+}
+
+/** Run the real build entrypoint (dist/build.js) as a subprocess. */
+function runBuildCli(requestId: string): { status: number; stdout: string; stderr: string } {
+  const result = spawnSync(
+    process.execPath,
+    [
+      join(PROJECT_ROOT, 'dist', 'build.js'),
+      '--request',
+      requestId,
+      '--cache-url',
+      CACHE_URL,
+    ],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  return {
+    status: result.status ?? -1,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+  };
 }
 
 async function scenarioCapacity(): Promise<void> {
@@ -440,12 +484,25 @@ async function scenarioCapacity(): Promise<void> {
     keys: ['base:alpine-3.20', appLayer.key, imageLayer.key],
     prepareMs: 60,
   });
-  await stageLayer('fair-holder', appLayer);
+  const fairToken = await claimToken('fair-holder', 'verifier-dead-worker', 60_000);
+  await stageLayer('fair-holder', appLayer, fairToken);
+  // Simulate the worker dying after one write: shrink the lease to 400ms and
+  // let it expire, so the request returns to `pending` while its staged layer
+  // keeps occupying the cache slot.
+  await q('POST', '/requests/fair-holder/heartbeat', { token: fairToken, leaseMs: 400 });
   await q('POST', '/requests', {
     id: 'fair-big',
     keys: ['assets:fonts', 'test:unit-fixtures', 'test:e2e-fixtures'],
     prepareMs: 60,
   });
+
+  // Wait for the shrunken lease to expire so the request is back to `pending`
+  // while its staged layer keeps holding the cache slot.
+  await waitFor(
+    async () => ((await tryGetRequest('fair-holder'))?.state === 'pending' ? true : null),
+    4000,
+    'fair-holder lease to expire back to pending',
+  );
 
   const uFair = await usage();
   const holderStaged = uFair.layers.find((l) => l.key === appLayer.key)?.stagedBy ?? [];
@@ -738,6 +795,248 @@ async function scenarioRestart(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// scenario 5: late operations are fenced and interrupted deliveries recover
+// ---------------------------------------------------------------------------
+
+async function scenarioFencingAndRecovery(): Promise<void> {
+  // --- A. timeout takeover: every late op from the dead lease is fenced -----
+  const id = 'fence-takeover';
+  await q('POST', '/requests', { id, keys: ['fence:1', 'fence:2'], prepareMs: 80 });
+  const claimed = await q<{ claim: any }>('POST', `/requests/${encodeURIComponent(id)}/claim`, {
+    workerId: 'dead-worker',
+    leaseMs: 700,
+  });
+  const deadToken = claimed.body.claim.token;
+  check(Boolean(deadToken), '租约 1：模拟领取后失联的工作进程', `attempt=${claimed.body.claim.attempt}`);
+
+  // A write with no token at all is refused and takes no slot.
+  const noToken = await fetch(
+    `${CACHE_URL}/layers/${encodeURIComponent('fence:1')}?requestId=${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: Buffer.from('no-lease'),
+      headers: { 'content-type': 'application/octet-stream' },
+      signal: AbortSignal.timeout(2000),
+    },
+  );
+  check(noToken.status === 401, '无租约写入被拒绝 (401 lease_token_required)，不占槽', `status=${noToken.status}`);
+
+  launchWorker('w-fence');
+  await waitState(id, 'ready', 12_000);
+  check((await getRequest(id)).state === 'ready', '租约到期后新领取者接手并完成交付');
+  await stopWorkers();
+  const slotsBefore = (await usage()).slotsUsed;
+
+  // The dead worker wakes up and retries its writes/delivery with the old token.
+  // Use a brand-new key so any success would visibly consume a fresh slot.
+  const lateWrite = await fetch(
+    `${CACHE_URL}/layers/${encodeURIComponent('fence:late-new')}?requestId=${encodeURIComponent(id)}` +
+      `&token=${encodeURIComponent(deadToken)}`,
+    {
+      method: 'PUT',
+      body: Buffer.from('stale-bytes'),
+      headers: { 'content-type': 'application/octet-stream' },
+      signal: AbortSignal.timeout(2000),
+    },
+  );
+  check(
+    lateWrite.status === 409 && (await lateWrite.json() as any).error === 'stale_claim',
+    '接手后旧租约的迟到写入被缓存拒绝 (409 stale_claim)',
+    `status=${lateWrite.status}`,
+  );
+  const uLate = await usage();
+  check(
+    uLate.slotsUsed === slotsBefore && !uLate.layers.some((l) => l.key === 'fence:late-new'),
+    '迟到写入没有重新占槽、没有改变层归属',
+    `slotsUsed=${uLate.slotsUsed} (before=${slotsBefore})`,
+  );
+
+  const lateFinalize = await cc('POST', `/groups/${encodeURIComponent(id)}/finalize`, {
+    keys: ['fence:1', 'fence:2'],
+    token: deadToken,
+  });
+  check(
+    lateFinalize.status === 409 && (lateFinalize.body as any).error === 'stale_claim',
+    '旧租约的迟到 finalize 被拒绝，已开放的组归属不变',
+    `status=${lateFinalize.status}`,
+  );
+  const lateQueueFinalize = await q('POST', `/requests/${encodeURIComponent(id)}/finalize`, {
+    token: deadToken,
+  });
+  check(lateQueueFinalize.status === 409, '队列侧旧 token 交付同样被拒绝 (409)');
+
+  const build = runBuildCli(id);
+  check(
+    build.status === 0 && build.stdout.includes('2/2 layers verified'),
+    '现有构建入口 build.js 读到完整组并校验通过',
+    build.stdout.trim().split('\n').slice(-1)[0],
+  );
+  await q('POST', `/requests/${encodeURIComponent(id)}/cancel`);
+  await waitState(id, 'cancelled', 6000);
+
+  // --- B. after revocation a late write cannot resurrect anything -----------
+  await stopWorkers();
+  const revId = 'fence-revoke';
+  await q('POST', '/requests', {
+    id: revId,
+    keys: ['base:alpine-3.20', 'fence:rev-x'],
+    prepareMs: 60,
+  });
+  const revToken = await claimToken(revId, 'rev-worker');
+  await stageLayer(revId, await fixtureLayer('base:alpine-3.20'), revToken);
+  const revCancel = await q('POST', `/requests/${revId}/cancel`);
+  check(revCancel.status === 202, '撤回进行中的请求 (202)');
+  await waitState(revId, 'cancelled', 8000);
+  check((await groupStatus(revId)) === 409, '撤回完成后组不可读');
+
+  const afterRevoke = await fetch(
+    `${CACHE_URL}/layers/${encodeURIComponent('fence:rev-z')}?requestId=${encodeURIComponent(revId)}` +
+      `&token=${encodeURIComponent(revToken)}`,
+    {
+      method: 'PUT',
+      body: Buffer.from('late-after-revoke'),
+      headers: { 'content-type': 'application/octet-stream' },
+      signal: AbortSignal.timeout(2000),
+    },
+  );
+  check(
+    afterRevoke.status === 409 && (await afterRevoke.json() as any).error === 'claim_revoked',
+    '撤回完成后旧租约迟到写入被墓碑拒绝 (409 claim_revoked)',
+    `status=${afterRevoke.status}`,
+  );
+  const uAfter = await usage();
+  check(
+    !uAfter.layers.some((l) => l.key === 'fence:rev-z') &&
+      !uAfter.layers.some((l) => l.key === 'fence:rev-x'),
+    '迟到写入未占槽，独占层已随撤回释放',
+  );
+  check(
+    (await cacheKeys()).has('base:alpine-3.20'),
+    '共享层 base 不受撤回与迟到写入影响，继续提供',
+  );
+  check((await readGroup(CACHE_URL, 'normal-docs')).ok, '共享 base 的已就绪组全程可读');
+
+  // --- C. delivery interrupted: kill the queue mid-finalize, then recover ---
+  const c1 = 'interrupt-valid';
+  await q('POST', '/requests', { id: c1, keys: ['iv:a', 'iv:b'], prepareMs: 60 });
+
+  await stop(queueProc);
+  await waitPortFree(`${QUEUE_URL}/health`);
+  queueProc = launchQueue('queue-hold', { QUEUE_FINALIZE_HOLD_MS: '900' });
+  await waitHttp(`${QUEUE_URL}/health`);
+
+  launchWorker('w-iv-1');
+  // Wait until phase 1 has landed (group exists but is still hidden) and the
+  // queue is paused inside finalize, then kill it with SIGKILL.
+  await waitFor(
+    async () => {
+      const groups = await cc('GET', '/usage').catch(() => null);
+      const pending = (groups?.body?.pendingGroups ?? []) as string[];
+      return pending.includes(c1) ? groups : null;
+    },
+    10_000,
+    'phase-1 pending group to appear while delivery is paused',
+  );
+  check((await groupStatus(c1)) === 409, '队列持久确认前缓存组仍不可读（含组内/原始层路径）');
+  check((await directLayerStatus('iv:a')) === 409, '持久确认前原始层读取同样 409');
+
+  await stop(queueProc);
+  await waitPortFree(`${QUEUE_URL}/health`);
+  queueProc = launchQueue('queue-recover');
+  await waitHttp(`${QUEUE_URL}/health`);
+
+  const recovered = await waitState(c1, 'ready', 12_000);
+  check(
+    recovered.state === 'ready' &&
+      recovered.history.some((h: any) => h.type === 'delivery_recovered'),
+    '交付中断后仍有效的交付从原快照自动恢复（delivery_recovered）',
+  );
+  const c1Read = await readGroup(CACHE_URL, c1);
+  check(c1Read.ok && c1Read.layers.length === 2, '恢复后整组可读且 2/2 层校验通过');
+  const c1Cli = runBuildCli(c1);
+  check(c1Cli.status === 0, '构建入口对自动恢复的组校验通过', `exit=${c1Cli.status}`);
+  // The scenario-C worker must not survive into D: it would otherwise claim
+  // the next request and keep its lease alive forever.
+  await stopWorkers();
+
+  // Free c1's exclusive slots so the next interrupted delivery has room under
+  // the fixed cache capacity; shared layers (e.g. base) stay in place.
+  await q('POST', `/requests/${c1}/cancel`);
+  await waitState(c1, 'cancelled', 8000);
+  await waitFor(
+    async () => (((await usage()).slotsUsed <= CAPACITY - 2) ? true : null),
+    8000,
+    'cancelled recovery slots to be reclaimed',
+  );
+
+  // --- D. interrupted delivery whose lease expired: rollback + takeover -----
+  const c2 = 'interrupt-expired';
+  await q('POST', '/requests', { id: c2, keys: ['ie:a', 'ie:b'], prepareMs: 60 });
+
+  await stop(queueProc);
+  await waitPortFree(`${QUEUE_URL}/health`);
+  // Hold the finalize effectively forever: the process is meant to be killed
+  // mid-delivery, so it must never recover on its own before that happens.
+  queueProc = launchQueue('queue-hold-2', { QUEUE_FINALIZE_HOLD_MS: '600000' });
+  await waitHttp(`${QUEUE_URL}/health`);
+
+  launchWorker('w-iv-2');
+  await waitFor(
+    async () => {
+      const h = await cc('GET', '/health').catch(() => null);
+      const groups = await cc('GET', '/usage').catch(() => null);
+      const pending = (groups?.body?.pendingGroups ?? []) as string[];
+      return h && pending.includes(c2) ? h : null;
+    },
+    10_000,
+    'second paused delivery to reach phase 1',
+  );
+  // Freeze the worker now: no more heartbeats, so the lease genuinely expires
+  // while the queue is paused inside finalize. This mirrors a worker that
+  // crashed after the cache had accepted phase 1.
+  await stopWorkers();
+  // Wait just past the lease so the durable claim is stale, then kill the
+  // paused queue before its hold ends and it recovers the delivery itself.
+  await sleep(LEASE_MS + 250);
+  await stop(queueProc);
+  await waitPortFree(`${QUEUE_URL}/health`);
+  queueProc = launchQueue('queue-recover-2');
+  await waitHttp(`${QUEUE_URL}/health`);
+
+  // A fresh worker claims the rolled-back request and delivers it anew.
+  launchWorker('w-takeover-2');
+  const c2Ready = await waitState(c2, 'ready', 15_000);
+  const c2Rec = await getRequest(c2);
+  check(
+    c2Ready.state === 'ready' &&
+      c2Rec.history.some((h: any) => h.type === 'delivery_rolled_back'),
+    '失效交付被回滚后由新领取者接手完成（delivery_rolled_back -> ready）',
+  );
+  check((await readGroup(CACHE_URL, c2)).ok, '接手完成后组可读且校验通过');
+
+  // --- E. queue restart while it is down: the cache alone still serves ------
+  await stop(queueProc);
+  await waitPortFree(`${QUEUE_URL}/health`);
+  const cacheOnly = await readGroup(CACHE_URL, 'normal-docs');
+  check(
+    cacheOnly.ok && cacheOnly.layers.length === 2,
+    '队列重启期间缓存仍完整提供已就绪且未撤回的组',
+    `${cacheOnly.layers.length} 层校验通过`,
+  );
+  const cacheOnlyCli = runBuildCli('normal-docs');
+  check(cacheOnlyCli.status === 0, '队列离线时 build.js 仍可直接从缓存读取并校验', `exit=${cacheOnlyCli.status}`);
+  check((await groupStatus(c2)) === 200, '队列离线不影响新接手完成组的可读性');
+
+  queueProc = launchQueue('queue-final');
+  await waitHttp(`${QUEUE_URL}/health`);
+  const finalHealth = await q('GET', '/health');
+  check(finalHealth.status === 200, '队列重新上线，服务恢复', `seq=${finalHealth.body.seq}`);
+
+  await q('POST', `/requests/${c2}/cancel`);
+  await waitState(c2, 'cancelled', 6000);
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -756,24 +1055,29 @@ async function run(): Promise<number> {
   );
 
   await scenario(
-    '[1/4] 正常交付 — 整组就绪前不可读，就绪后可读全部',
+    '[1/5] 正常交付 — 整组就绪前不可读，就绪后可读全部',
     '就绪前不可读 / 就绪后整组可读',
     scenarioNormal,
   );
   await scenario(
-    '[2/4] 容量竞争 — 全有全无准入、写入即占槽、撤回释放共享槽位',
+    '[2/5] 容量竞争 — 全有全无准入、写入即占槽、撤回释放共享槽位',
     '全有全无准入 / 撤回释放槽位',
     scenarioCapacity,
   );
   await scenario(
-    '[3/4] 领取超时接手 — 只有当前领取者能交付',
+    '[3/5] 领取超时接手 — 只有当前领取者能交付',
     '租约超时被接手 / 过期领取者不可交付',
     scenarioTakeover,
   );
   await scenario(
-    '[4/4] 重启恢复 — 队列与缓存独立重启，准备与撤回自动继续',
+    '[4/5] 重启恢复 — 队列与缓存独立重启，准备与撤回自动继续',
     '已就绪可读 / 准备与撤回自动继续',
     scenarioRestart,
+  );
+  await scenario(
+    '[5/5] 迟到操作围栏与交付中断恢复 — 旧租约不得占槽/改归属/开读取，中断交付可恢复或被接手',
+    '迟到操作被拒 / 中断交付自动恢复或回滚接手 / 队列离线缓存仍服务',
+    scenarioFencingAndRecovery,
   );
 
   const total = (Date.now() - T0) / 1000;

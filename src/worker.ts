@@ -112,7 +112,15 @@ function classify(err: unknown): never {
   if (err instanceof RemoteError) {
     const body = err.body as { error?: string; retryable?: boolean } | null;
     const code = body?.error ?? '';
-    if (err.status === 409 && ['stale_claim', 'claim_revoked', 'lease_expired', 'not_claimable'].includes(code)) {
+    if (
+      err.status === 409 &&
+      ['stale_claim', 'claim_revoked', 'lease_expired', 'not_claimable'].includes(code)
+    ) {
+      throw new Abandoned(code);
+    }
+    // A missing/rejected fence token means this worker no longer owns the
+    // request; retrying the write cannot fix that, so abandon it.
+    if (err.status === 401 && code === 'lease_token_required') {
       throw new Abandoned(code);
     }
     // cache_full means admission was tighter than the cache's own limit; wait
@@ -200,7 +208,7 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
       const written = await must(
         () =>
           cache<{ size: number; checksum: string; deduplicated?: boolean }>(
-            `/layers/${encodeURIComponent(key)}?requestId=${encodeURIComponent(id)}`,
+            `/layers/${encodeURIComponent(key)}?requestId=${encodeURIComponent(id)}&token=${encodeURIComponent(grant.token)}`,
             { method: 'PUT', body: content.bytes, headers: { 'content-type': 'application/octet-stream' } },
             5000,
           ),

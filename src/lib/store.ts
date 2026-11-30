@@ -50,6 +50,19 @@ export interface RequestRecord {
   cancelledAt: string | null;
   /** Cache epoch observed when the group became readable. */
   cacheEpoch: string | null;
+  /**
+   * Durable delivery intent. Written *before* the cache is asked to finalize,
+   * so a crash mid-delivery leaves enough evidence on disk to decide whether
+   * the in-flight delivery must be recovered (same lease still valid) or
+   * rolled back for a fresh claimant (lease lost/revoked).
+   */
+  delivery: {
+    token: string;
+    attempt: number;
+    workerId: string;
+    expiresAt: number;
+    at: string;
+  } | null;
   history: HistoryEntry[];
 }
 
@@ -84,6 +97,10 @@ export class Store {
         const parsed = JSON.parse(raw) as StateSnapshot;
         if (parsed?.version !== 1 || typeof parsed.requests !== 'object') {
           throw new Error('unsupported queue snapshot format');
+        }
+        // Normalize snapshots from older builds that predate delivery intents.
+        for (const rec of Object.values(parsed.requests)) {
+          rec.delivery ??= null;
         }
         this.state = parsed;
         jsonLog('queue', 'state_loaded', {

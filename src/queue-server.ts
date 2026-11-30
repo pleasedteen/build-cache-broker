@@ -58,12 +58,28 @@ interface CacheInfo {
   slotsUsed: number;
   keys: Map<string, { size: number; checksum: string }>;
   groups: Set<string>;
+  pendingGroups: Set<string>;
   stagedBy: Map<string, string[]>;
 }
 
 let cacheInfo: CacheInfo | null = null;
 let cacheUp = false;
 const claimLock = new Mutex();
+
+/**
+ * Delivery tokens whose recovery is in progress. Set the moment reconciliation
+ * starts opening the cache group, before any durable state change, so a late
+ * request from the old worker cannot roll the delivery back in the window
+ * between the cache commit and the durable `ready` transition.
+ */
+const recoveryInFlight = new Set<string>();
+
+/**
+ * Requests whose delivery is currently executing inside the finalize HTTP
+ * handler (possibly paused on a test failpoint). Reconciliation must not
+ * touch these: the handler owns the state machine until it returns.
+ */
+const handlerDeliveries = new Set<string>();
 
 const store = new Store(dataDir);
 let fixtureSets: Record<string, string[]> = {};
@@ -196,6 +212,7 @@ async function fetchUsage(): Promise<CacheInfo | null> {
       slotsUsed: usage.slotsUsed,
       keys: new Map(usage.layers.map((l) => [l.key, { size: l.size, checksum: l.checksum }])),
       groups: new Set(usage.groups),
+      pendingGroups: new Set(usage.pendingGroups ?? []),
       stagedBy: new Map(
         usage.layers.map((l) => [l.key, Array.isArray(l.stagedBy) ? l.stagedBy : []]),
       ),
@@ -210,17 +227,73 @@ async function fetchUsage(): Promise<CacheInfo | null> {
   }
 }
 
-async function cacheRelease(requestId: string): Promise<boolean> {
+async function cacheRelease(requestId: string, reason = 'unspecified'): Promise<boolean> {
   try {
     await remoteJson(
       `${cacheUrl}/groups/${encodeURIComponent(requestId)}/release`,
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-release-reason': reason },
+        body: '{}',
+      },
       1200,
     );
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * Mirror a granted lease into the cache. Every cache-side write/delivery is
+ * fenced on this token, so after a takeover or revocation a stale worker's
+ * late writes cannot take slots, re-attribute layers or open the group.
+ */
+async function cacheRegisterLease(
+  requestId: string,
+  lease: { token: string; attempt: number; workerId: string; expiresAt: number },
+): Promise<boolean> {
+  try {
+    await remoteJson(
+      `${cacheUrl}/leases/${encodeURIComponent(requestId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(lease),
+      },
+      1200,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Withdraw a lease that was mirrored to the cache but never durably granted. */
+async function cacheWithdrawLease(requestId: string, token: string): Promise<void> {
+  try {
+    await remoteJson(
+      `${cacheUrl}/leases/${encodeURIComponent(requestId)}?token=${encodeURIComponent(token)}`,
+      { method: 'DELETE' },
+      1200,
+    );
+  } catch {
+    // Best effort: an unclaimed lease is harmless and overwritten by the next
+    // registration for this request.
+  }
+}
+
+/** Phase 2 of delivery: make the finalized (but still hidden) group visible. */
+async function cacheCommitGroup(requestId: string, token: string): Promise<void> {
+  await remoteJson(
+    `${cacheUrl}/groups/${encodeURIComponent(requestId)}/commit`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token }),
+    },
+    2500,
+  );
 }
 
 /** Expire stale leases. Called before every claim and on every reconcile tick. */
@@ -372,6 +445,25 @@ async function claimNext(
       const now = Date.now();
       const expiresAt = now + leaseMs;
 
+      // Register the lease with the cache before the queue durably grants it.
+      // If this fails the claim is not persisted, so the request stays pending
+      // and a later claim retries cleanly with no stale state anywhere.
+      const registered = await cacheRegisterLease(req.id, {
+        token,
+        attempt,
+        workerId,
+        expiresAt,
+      });
+      if (!registered) {
+        return {
+          claim: null,
+          request: null,
+          todo: [],
+          reason: 'cache_unavailable',
+          capacity: capacitySnapshot(),
+        };
+      }
+
       const granted = await store.mutate((draft) => {
         const live = draft.requests[req.id];
         if (!live || live.state !== 'pending') return null;
@@ -396,6 +488,10 @@ async function claimNext(
       });
 
       if (!granted) {
+        // The request moved (e.g. a concurrent cancellation) between the
+        // admission check and the durable grant. Withdraw the just-registered
+        // cache lease; the reconciler completes any required release.
+        await cacheWithdrawLease(req.id, token);
         return {
           claim: null,
           request: null,
@@ -513,6 +609,7 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
           cancelRequestedAt: null,
           cancelledAt: null,
           cacheEpoch: null,
+          delivery: null,
           history: [{ at: timestamp, type: 'created', detail: { keys } }],
         };
         draft.requests[id] = rec;
@@ -640,34 +737,91 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
   if (!pre) throw new HttpError(404, 'request_not_found', `request ${id} not found`);
   assertActiveClaim(pre, token, Date.now());
 
+  const holdMs = Number(process.env.QUEUE_FINALIZE_HOLD_MS ?? 0);
+  handlerDeliveries.add(id);
+  try {
+    await runFinalizeDelivery(id, token, holdMs, res);
+  } finally {
+    // Always release the in-handler marker, even on error: otherwise the
+    // reconciler would skip this request forever after a failed delivery.
+    handlerDeliveries.delete(id);
+  }
+}
+
+async function runFinalizeDelivery(
+  id: string,
+  token: string,
+  holdMs: number,
+  res: ServerResponse,
+): Promise<void> {
+  const pre = store.snapshot().requests[id]!;
+
+  // Step 1 — persist the delivery intent *before* any cache-side visibility
+  // change. If the process dies afterwards, the snapshot proves a delivery was
+  // in flight and reconciliation can recover or roll it back deterministically.
+  await store.mutate((draft) => {
+    const live = findRequest(draft, id);
+    assertActiveClaim(live, token, Date.now());
+    if (live.delivery && live.delivery.token !== token) {
+      throw new HttpError(409, 'stale_claim', 'another delivery is already in flight');
+    }
+    if (!live.delivery) {
+      live.delivery = {
+        token,
+        attempt: live.claim!.attempt,
+        workerId: live.claim!.owner,
+        expiresAt: live.claim!.expiresAt,
+        at: new Date().toISOString(),
+      };
+      pushHistory(live, 'delivery_started', { attempt: live.claim!.attempt });
+      live.updatedAt = new Date().toISOString();
+    }
+  });
+
+  // Step 2 — cache phase 1: validate all layers and record the group as
+  // *pending*. Read paths keep answering 409 until the commit in step 4, so
+  // nothing becomes readable before the queue's durable confirmation.
   try {
     await remoteJson(
       `${cacheUrl}/groups/${encodeURIComponent(id)}/finalize`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ keys: pre.keys }),
+        body: JSON.stringify({ keys: pre.keys, token }),
       },
       2500,
     );
   } catch (err) {
     if (err instanceof RemoteError) {
       if (err.status === 409) {
+        const body = err.body as { error?: string } | null;
+        if (body?.error === 'stale_claim' || body?.error === 'claim_revoked') {
+          // The cache already fenced this token. Roll back only if the
+          // request is still ours to roll back; a recovered/ready group must
+          // never be torn down by a late worker (rollbackDelivery enforces).
+          await rollbackDelivery(id, token);
+          throw new HttpError(409, body.error, 'the lease was lost before delivery');
+        }
         throw new HttpError(409, 'layers_missing', 'cache reports some layers are still missing', {
           detail: err.body,
         });
       }
       throw new HttpError(502, 'cache_rejected', err.message);
     }
+    // Transport failure: the intent stays durable; reconciliation retries
+    // phase 1 (idempotent on the cache) while the lease is alive.
     throw new HttpError(503, 'cache_unavailable', 'cache service unreachable during finalize', {
       retryable: true,
     });
   }
 
+  if (Number.isFinite(holdMs) && holdMs > 0) await sleep(holdMs);
+
+  // Step 3 — durable confirmation. Only now does the queue consider the
+  // request ready; the cache group is still hidden until step 4 succeeds.
   let claimLost: HttpError | null = null;
   const updated = await store.mutate((draft) => {
     const live = findRequest(draft, id);
-    // A cancellation or lease takeover may have raced with the cache call.
     try {
       assertActiveClaim(live, token, Date.now());
     } catch (err) {
@@ -679,6 +833,7 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
     live.updatedAt = live.readyAt;
     live.cacheEpoch = cacheInfo?.epoch ?? null;
     live.claim = null;
+    live.delivery = null;
     live.error = null;
     for (const key of live.keys) {
       live.prepared[key] ??= { size: 0, checksum: '' };
@@ -688,21 +843,67 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
   });
 
   if (!updated) {
-    // The cache committed the group, but the claim changed while it did.
-    // Undo the commit only when nobody else is delivering this request:
-    //   - revoked / back to pending: release so it cannot stay readable;
-    //   - now ready: another worker already delivered it, keep the group;
-    //   - preparing under a newer claim: that worker's finalize will confirm
-    //     the identical content, so deleting the group would only hurt.
-    const live = store.snapshot().requests[id];
-    if (!live || live.state === 'pending' || live.state === 'cancelling' || live.state === 'cancelled') {
-      await cacheRelease(id);
-    }
+    await rollbackDelivery(id, token);
     throw claimLost ?? new HttpError(409, 'stale_claim', 'lease lost during finalize');
+  }
+
+  // Step 4 — cache phase 2: open the group for reads. If this call fails, the
+  // durable state already says `ready`; reconciliation retries the commit
+  // until the cache catches up, and the group never opens under a lost lease
+  // because the commit itself is token-fenced on the cache.
+  try {
+    await cacheCommitGroup(id, token);
+  } catch (err) {
+    jsonLog('queue', 'commit_pending_retry', {
+      id,
+      message: err instanceof Error ? err.message : String(err),
+    });
   }
 
   jsonLog('queue', 'request_ready', { id, layers: updated.keys.length });
   sendJson(res, 200, { ok: true, request: view(updated) });
+}
+
+/**
+ * Undo a delivery whose lease was lost before durable confirmation: clear the
+ * in-flight intent and ask the cache to drop any pending group/staged layers.
+ * Only safe while the request has not been delivered: once it is `ready` the
+ * group belongs to the build side and a late stale worker must not touch it.
+ */
+async function rollbackDelivery(id: string, token: string): Promise<void> {
+  // A recovery that has already opened (or is opening) the cache group owns
+  // this request now; a late worker must not tear it down.
+  if (recoveryInFlight.has(id)) return;
+  const live = store.snapshot().requests[id];
+  // The intent is ours to roll back while the request has not been delivered
+  // or revoked: it is either still `preparing` under the stale claim, or the
+  // lease expiry has already moved it back to `pending`.
+  const rollbackable =
+    live &&
+    (live.state === 'preparing' || live.state === 'pending') &&
+    live.delivery?.token === token;
+  if (!rollbackable) {
+    // Already delivered, revoked, or taken over by a newer delivery — the
+    // cache state is owned by another state machine now.
+    return;
+  }
+  await store.mutate((draft) => {
+    const rec = draft.requests[id];
+    if (
+      rec &&
+      (rec.state === 'preparing' || rec.state === 'pending') &&
+      rec.delivery?.token === token
+    ) {
+      rec.delivery = null;
+      rec.claim = null;
+      rec.updatedAt = new Date().toISOString();
+      pushHistory(rec, 'delivery_rolled_back');
+    }
+  });
+  // Ask the cache to drop the hidden pending group and any staged layers. If
+  // the request vanished entirely this is still a safe idempotent no-op that
+  // plants the revocation tombstone.
+  await cacheRelease(id, 'rollback-delivery');
 }
 
 async function cancelRequest(id: string, res: ServerResponse): Promise<void> {
@@ -729,7 +930,7 @@ async function cancelRequest(id: string, res: ServerResponse): Promise<void> {
   // is unreachable the request stays in `cancelling` and the reconciler
   // retries; the status response always tells the truth about that.
   const reachable = changed ? Boolean(await fetchUsage()) : cacheUp;
-  if (changed && reachable) void reconcileOnce();
+  if (changed && reachable) void reconcileLocked();
 
   sendJson(res, changed ? 202 : 200, {
     ok: true,
@@ -743,22 +944,35 @@ async function cancelRequest(id: string, res: ServerResponse): Promise<void> {
 // Reconciliation
 // ---------------------------------------------------------------------------
 
-let reconciling = false;
+let reconcileChain: Promise<void> = Promise.resolve();
+
+/**
+ * Serialize reconciliation across the boot-time trigger, the interval timer
+ * and ad-hoc post-cancellation runs. Two concurrent reconciles can otherwise
+ * observe each other's half-finished state across their `await`s (e.g.
+ * garbage-collecting a group another tick is about to recover).
+ */
+function reconcileLocked(): Promise<void> {
+  const next = reconcileChain.then(() => reconcileOnce());
+  reconcileChain = next.catch(() => undefined);
+  return next;
+}
 
 async function reconcileOnce(): Promise<void> {
-  if (reconciling) return;
-  reconciling = true;
+  // Serialization is provided by reconcileLocked(); this function only runs
+  // one at a time.
   try {
     await expireLeases();
-    const usage = await fetchUsage();
+    let usage = await fetchUsage();
     if (!usage) return;
+    const initialUsage = usage;
 
-    const state = store.snapshot();
+    let state = store.snapshot();
 
     // A ready request whose cache group vanished (e.g. cache data wiped) must
     // be rebuilt before builds can read it again.
     const lost = Object.values(state.requests).filter(
-      (r) => r.state === 'ready' && !usage.groups.has(r.id),
+      (r) => r.state === 'ready' && !initialUsage.groups.has(r.id),
     );
     if (lost.length > 0) {
       await store.mutate((draft) => {
@@ -768,19 +982,126 @@ async function reconcileOnce(): Promise<void> {
           live.state = 'pending';
           live.claim = null;
           live.readyAt = null;
+          live.delivery = null;
           live.prepared = {};
           live.error = 'cache_group_lost';
           live.updatedAt = new Date().toISOString();
           pushHistory(live, 'cache_group_lost');
         }
       });
+      state = store.snapshot();
+    }
+
+    // Recover or roll back deliveries interrupted between the durable intent
+    // and the cache visibility commit. The intent snapshot is the authority:
+    // the same lease still being valid means "recover automatically"; an
+    // expired or revoked lease means "roll back and let a new claimant take
+    // over".
+    const inFlight = Object.values(state.requests).filter((r) => r.delivery !== null);
+    for (const req of inFlight) {
+      // The finalize HTTP handler owns this delivery right now (it may be
+      // paused on a failpoint); never race it from a reconcile tick.
+      if (handlerDeliveries.has(req.id)) continue;
+      const delivery = req.delivery!;
+      const stillOurs =
+        req.state === 'preparing' &&
+        req.claim !== null &&
+        req.claim.token === delivery.token &&
+        req.claim.expiresAt > Date.now();
+      if (!stillOurs) {
+        await rollbackDelivery(req.id, delivery.token);
+        jsonLog('queue', 'delivery_rolled_back', { id: req.id });
+        continue;
+      }
+      try {
+        if (usage.pendingGroups.has(req.id) || !usage.groups.has(req.id)) {
+          // Phase 1 durable (or missing): make sure the hidden group exists,
+          // then open it. finalize is idempotent for the same lease, so this
+          // is safe whether or not the pending record is already on disk.
+          if (!usage.pendingGroups.has(req.id)) {
+            await remoteJson(
+              `${cacheUrl}/groups/${encodeURIComponent(req.id)}/finalize`,
+              {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ keys: req.keys, token: delivery.token }),
+              },
+              2500,
+            );
+          }
+          // Claim the recovery before opening the group: any late worker
+          // request racing us must observe that this delivery is no longer
+          // eligible for rollback.
+          recoveryInFlight.add(req.id);
+          try {
+            // Open the group *before* the durable ready transition: another
+            // reconcile tick must never observe a "ready with no cache group"
+            // and garbage-collect a delivery that is actually in flight.
+            await cacheCommitGroup(req.id, delivery.token);
+            const verify = await fetchUsage();
+            if (!verify?.groups.has(req.id)) {
+              throw new Error('commit did not make the group visible');
+            }
+          } catch (err) {
+            recoveryInFlight.delete(req.id);
+            throw err;
+          }
+        }
+        // The cache now durably shows the group. Durably confirm ready and
+        // retire the delivery intent.
+        const updated = await store.mutate((draft) => {
+          const live = draft.requests[req.id];
+          if (!live || live.state !== 'preparing' || live.claim?.token !== delivery.token) {
+            return null;
+          }
+          live.state = 'ready';
+          live.readyAt = new Date().toISOString();
+          live.updatedAt = live.readyAt;
+          live.claim = null;
+          live.delivery = null;
+          live.error = null;
+          for (const key of live.keys) live.prepared[key] ??= { size: 0, checksum: '' };
+          pushHistory(live, 'delivery_recovered', { attempt: delivery.attempt });
+          return live;
+        });
+        recoveryInFlight.delete(req.id);
+        if (updated) jsonLog('queue', 'delivery_recovered', { id: req.id });
+      } catch (err) {
+        jsonLog('queue', 'delivery_recover_retry', {
+          id: req.id,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // Re-read usage after the recovery work before deciding about orphans.
+    usage = (await fetchUsage()) ?? usage;
+    state = store.snapshot();
+
+    // Garbage-collect cache groups no queue state accounts for (e.g. a crash
+    // before the delivery intent was durably recorded). Nothing may stay
+    // readable that the queue has not durably confirmed. Requests that are
+    // ready, preparing (possibly mid-delivery) or carry an in-flight intent
+    // are always exempt: their group is owned by an active state machine.
+    const known = new Set(Object.keys(state.requests));
+    for (const groupId of usage.groups) {
+      const req = state.requests[groupId];
+      const owned =
+        req &&
+        (req.state === 'ready' ||
+          req.state === 'preparing' ||
+          req.state === 'cancelling' ||
+          req.delivery !== null);
+      if (!known.has(groupId) || !owned) {
+        await cacheRelease(groupId, 'orphan-gc');
+      }
     }
 
     // Finish revocations, including any that were accepted while the cache
     // was unreachable.
     for (const req of Object.values(state.requests)) {
       if (req.state !== 'cancelling') continue;
-      const released = await cacheRelease(req.id);
+      const released = await cacheRelease(req.id, 'finish-cancellation');
       if (!released) continue;
       await store.mutate((draft) => {
         const live = draft.requests[req.id];
@@ -789,13 +1110,15 @@ async function reconcileOnce(): Promise<void> {
         live.cancelledAt = new Date().toISOString();
         live.updatedAt = live.cancelledAt;
         live.claim = null;
+        live.delivery = null;
         pushHistory(live, 'cancelled');
       });
       jsonLog('queue', 'request_cancelled', { id: req.id });
     }
 
     // Clean up any layer a worker managed to stage *after* its request was
-    // cancelled: release is idempotent and only deletes unreferenced layers.
+    // cancelled: the cache tombstones new writes, and release is idempotent
+    // for anything already on disk.
     const cancelled = Object.values(state.requests).filter((r) => r.state === 'cancelled');
     if (cancelled.length > 0) {
       const fresh = await fetchUsage();
@@ -803,7 +1126,7 @@ async function reconcileOnce(): Promise<void> {
         for (const req of cancelled) {
           const hasGroup = fresh.groups.has(req.id);
           const staged = [...fresh.stagedBy.values()].some((ids) => ids.includes(req.id));
-          if (hasGroup || staged) await cacheRelease(req.id);
+          if (hasGroup || staged) await cacheRelease(req.id, 'cancelled-cleanup');
         }
       }
     }
@@ -811,8 +1134,6 @@ async function reconcileOnce(): Promise<void> {
     jsonLog('queue', 'reconcile_error', {
       message: err instanceof Error ? err.message : String(err),
     });
-  } finally {
-    reconciling = false;
   }
 }
 
@@ -845,9 +1166,9 @@ async function main(): Promise<void> {
     });
   });
   setInterval(() => {
-    void reconcileOnce();
+    void reconcileLocked();
   }, 400).unref();
-  void reconcileOnce();
+  void reconcileLocked();
 }
 
 main().catch((err) => {
@@ -857,6 +1178,14 @@ main().catch((err) => {
 
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
+process.on('uncaughtException', (err) => {
+  jsonLog('queue', 'fatal', { kind: 'uncaughtException', message: err instanceof Error ? err.stack ?? err.message : String(err) });
+  process.exit(1);
+});
+process.on('unhandledRejection', (err) => {
+  jsonLog('queue', 'fatal', { kind: 'unhandledRejection', message: err instanceof Error ? err.stack ?? String(err) : String(err) });
+  process.exit(1);
+});
 function shutdown(): void {
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();

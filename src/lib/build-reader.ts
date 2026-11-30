@@ -4,6 +4,7 @@
  * group. Then it downloads every layer and checks checksums.
  */
 import { createHash } from 'node:crypto';
+import { sleep } from './util';
 import type { CacheGroupManifest } from './types';
 
 export interface LayerReadResult {
@@ -37,9 +38,19 @@ function sha256(buf: Buffer): string {
 
 export async function readGroup(cacheUrl: string, requestId: string): Promise<GroupReadResult> {
   const base = cacheUrl.replace(/\/+$/, '');
-  const manifestRes = await fetch(`${base}/groups/${encodeURIComponent(requestId)}`, {
-    signal: AbortSignal.timeout(3000),
-  });
+  // The queue marks a request ready a moment before the cache visibility
+  // commit lands (the commit is retried by reconciliation if it fails). Retry
+  // the manifest briefly so a build racing that window still gets the complete
+  // group instead of a spurious 409.
+  const deadline = Date.now() + 4000;
+  let manifestRes: Response;
+  for (;;) {
+    manifestRes = await fetch(`${base}/groups/${encodeURIComponent(requestId)}`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (manifestRes.status !== 409 || Date.now() >= deadline) break;
+    await sleep(60);
+  }
   if (!manifestRes.ok) {
     const body = (await manifestRes.json().catch(() => ({}))) as { error?: string; message?: string };
     throw new GroupNotReadyError(
