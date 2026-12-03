@@ -9,9 +9,17 @@
  *   2. capacity contention  — all-or-nothing admission, no partial slot grab,
  *                             a smaller older-blocked request still proceeds,
  *                             and revoking the ready holder unblocks the waiter
- *   3. lease timeout        — an abandoned claim is taken over by another
+ *   3. manifest conformance  — a worker missing a fixture, or holding a
+ *                             same-named fixture with different bytes, must not
+ *                             make a request ready or publish a substitute; an
+ *                             old wrong staging under the same key is never
+ *                             reused; with capacity, a healthy worker takes the
+ *                             original request over automatically; same key +
+ *                             same correct content keeps sharing; final bytes
+ *                             match the queue's configured manifest
+ *   4. lease timeout        — an abandoned claim is taken over by another
  *                             process, and the stale claimer cannot deliver
- *   4. restart recovery     — queue and cache restart independently; ready
+ *   5. restart recovery     — queue and cache restart independently; ready
  *                             groups stay readable, unfinished preparation and
  *                             cancellation resume automatically
  *
@@ -19,8 +27,9 @@
  * possible actor. Everything runs under a hard 80 s budget (deps excluded).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createWriteStream, mkdirSync, rmSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { copyFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readGroup, GroupNotReadyError } from './lib/build-reader';
 import { sleep } from './lib/util';
@@ -90,11 +99,15 @@ function launchCache(tag: string): Proc {
 }
 
 function launchWorker(tag: string): Proc {
+  return launchWorkerWithFixture(tag, join(PROJECT_ROOT, 'fixtures'));
+}
+
+function launchWorkerWithFixture(tag: string, fixtureDir: string): Proc {
   const proc = launch(tag, 'worker.js', [
     '--worker-id', tag,
     '--queue-url', QUEUE_URL,
     '--cache-url', CACHE_URL,
-    '--fixture-dir', join(PROJECT_ROOT, 'fixtures'),
+    '--fixture-dir', fixtureDir,
     '--lease-ms', String(LEASE_MS),
     '--poll-ms', '40',
   ]);
@@ -231,7 +244,7 @@ async function usage(): Promise<{
   capacity: number;
   slotsUsed: number;
   slotsFree: number;
-  layers: Array<{ key: string; groups: string[]; stagedBy: string[] }>;
+  layers: Array<{ key: string; checksum: string; expectedChecksum: string | null; groups: string[]; stagedBy: string[] }>;
 }> {
   const res = await cc('GET', '/usage');
   if (res.status !== 200) throw new Error(`GET /usage -> ${res.status}`);
@@ -408,15 +421,66 @@ async function fixtureLayer(key: string): Promise<FixtureLayer> {
   return { key, bytes: await readFile(join(PROJECT_ROOT, 'fixtures', entry.file)), checksum: entry.checksum };
 }
 
+/**
+ * A fixture directory deliberately broken relative to the configured manifest:
+ *  - `test:unit-fixtures` is absent (missing fixture)
+ *  - `app:api-service` exists under its usual name but holds different bytes
+ *    (wrong fixture)
+ * Everything else is the genuine configured content. A worker using this
+ * directory must never substitute wrong bytes for those two layers.
+ */
+async function buildBrokenFixtureDir(dir: string): Promise<void> {
+  mkdirSync(join(dir, 'layers'), { recursive: true });
+  const manifest = JSON.parse(
+    await readFile(join(PROJECT_ROOT, 'fixtures', 'manifest.json'), 'utf8'),
+  ) as { layers: Array<{ key: string; file: string; size: number; checksum: string }> };
+  const layers: Array<{ key: string; file: string; size: number; checksum: string }> = [];
+  for (const entry of manifest.layers) {
+    if (entry.key === 'test:unit-fixtures') continue; // missing entirely
+    const dest = join('layers', `broken-${entry.file.split('/').pop()}`);
+    if (entry.key === 'app:api-service') {
+      await writeFile(join(dir, dest), Buffer.from('not-the-configured-api-service-bytes!!'));
+    } else {
+      await copyFile(join(PROJECT_ROOT, 'fixtures', entry.file), join(dir, dest));
+    }
+    layers.push({
+      ...entry,
+      file: dest,
+    });
+  }
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify({ layers }, null, 2));
+}
+
 /** Stage a layer directly in the cache, attributed to a request, without a worker. */
 async function stageLayer(requestId: string, layer: FixtureLayer): Promise<void> {
-  const res = await fetch(`${CACHE_URL}/layers/${encodeURIComponent(layer.key)}?requestId=${encodeURIComponent(requestId)}`, {
+  await putLayer(layer.key, layer.bytes, requestId);
+}
+
+/** PUT raw bytes for a key and return the cache's response status/body. */
+async function putLayer(
+  key: string,
+  bytes: Buffer,
+  requestId?: string,
+  expectedChecksum?: string,
+): Promise<{ status: number; body: any }> {
+  const params = new URLSearchParams();
+  if (requestId) params.set('requestId', requestId);
+  if (expectedChecksum) params.set('expectedChecksum', expectedChecksum);
+  const qs = params.toString();
+  const res = await fetch(`${CACHE_URL}/layers/${encodeURIComponent(key)}${qs ? `?${qs}` : ''}`, {
     method: 'PUT',
-    body: layer.bytes,
+    body: bytes,
     headers: { 'content-type': 'application/octet-stream' },
     signal: AbortSignal.timeout(3000),
   });
-  if (!res.ok) throw new Error(`staging ${layer.key} failed: ${res.status} ${await res.text()}`);
+  const text = await res.text();
+  let body: unknown = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = text;
+  }
+  return { status: res.status, body };
 }
 
 async function scenarioCapacity(): Promise<void> {
@@ -616,6 +680,222 @@ async function scenarioTakeover(): Promise<void> {
   await waitState(id, 'cancelled', 6000);
 }
 
+/**
+ * Manifest-conformant delivery.
+ *
+ *   A. A worker whose fixture lacks a layer, or whose same-named fixture holds
+ *      different bytes, must never let a request become ready and must never
+ *      publish substitute content. An *old wrong staging under the same key*
+ *      must not be reused as "already prepared" either.
+ *   B. With enough capacity, a healthy worker automatically takes over and
+ *      completes the original request while the mismatched worker keeps
+ *      polling; the request is not re-submitted.
+ *   C. Same key + same correct content keeps sharing its slot and stays
+ *      readable to existing consumers; pure-key requests still work.
+ *   D. Final bytes for every delivered layer equal the configured manifest.
+ */
+async function scenarioManifest(): Promise<void> {
+  const brokenDir = join(RUN_DIR, 'fixtures-broken');
+  await buildBrokenFixtureDir(brokenDir);
+
+  const manifest = JSON.parse(
+    await readFile(join(PROJECT_ROOT, 'fixtures', 'manifest.json'), 'utf8'),
+  ) as { layers: Array<{ key: string; file: string; size: number; checksum: string }> };
+  const configured = new Map(manifest.layers.map((l) => [l.key, l]));
+  const configuredChecksum = (key: string): string => {
+    const entry = configured.get(key);
+    if (!entry) throw new Error(`no configured manifest entry for ${key}`);
+    return entry.checksum;
+  };
+  const configuredBytes = async (key: string): Promise<Buffer> => {
+    const entry = configured.get(key);
+    if (!entry) throw new Error(`no configured manifest entry for ${key}`);
+    return readFile(join(PROJECT_ROOT, 'fixtures', entry.file));
+  };
+  const sha = (buf: Buffer): string => createHash('sha256').update(buf).digest('hex');
+
+  // ---- A1. Missing fixture never yields readiness ------------------------
+  const missingId = 'mismatch-missing';
+  const wrongLayerKey = 'app:api-service';
+  // Seed an *old wrong staging* for the same key, attributed to this request.
+  const wrongBytes = Buffer.from('stale-wrong-api-service-from-an-older-run!!');
+  const seed = await putLayer(wrongLayerKey, wrongBytes, missingId);
+  check(
+    seed.status < 400,
+    '旧的错误暂存已写入同一 key（内容不符配置清单）',
+    `status=${seed.status}, checksum=${sha(wrongBytes).slice(0, 12)}`,
+  );
+  await q('POST', '/requests', {
+    id: missingId,
+    keys: ['base:alpine-3.20', wrongLayerKey, 'test:unit-fixtures'],
+    prepareMs: 40,
+  });
+  const seeded = await usage();
+  const seededLayer = seeded.layers.find((l) => l.key === wrongLayerKey);
+  check(
+    seededLayer?.checksum === sha(wrongBytes),
+    '缓存中该 key 当前内容与清单不符',
+    `checksum=${seededLayer?.checksum?.slice(0, 12)}, expected=${configuredChecksum(wrongLayerKey).slice(0, 12)}`,
+  );
+
+  launchWorkerWithFixture('w-broken', brokenDir);
+  await waitFor(
+    async () => {
+      const r = await tryGetRequest(missingId);
+      return r && (r.history.some((h: any) => h.type === 'worker_abandoned') || r.attempts >= 2)
+        ? r
+        : null;
+    },
+    8000,
+    'mismatched worker to be rejected',
+  );
+  const afterBroken = await getRequest(missingId);
+  check(
+    afterBroken.state !== 'ready' && afterBroken.state !== 'cancelling' && afterBroken.state !== 'cancelled',
+    '夹具缺失/内容不符时请求不会就绪',
+    `state=${afterBroken.state}, error=${afterBroken.error}`,
+  );
+  const abandoned = afterBroken.history.filter((h: any) => h.type === 'worker_abandoned');
+  check(
+    abandoned.length > 0 && abandoned[abandoned.length - 1].detail.reason === 'fixture_mismatch',
+    '错配 worker 上报放弃，请求被释放回队列',
+    `reason=${abandoned[abandoned.length - 1]?.detail?.reason}`,
+  );
+  check((await groupStatus(missingId)) === 409, '错误的暂存没有让请求就绪（组仍不可读）');
+  const seededStatus = await directLayerStatus(wrongLayerKey);
+  check(
+    seededStatus !== 200,
+    '旧错误暂存即使同 key 也不能被直接发布读取',
+    `status=${seededStatus}, expected=${configuredChecksum(wrongLayerKey).slice(0, 12)}`,
+  );
+  const staleCached = (await usage()).layers.find((l) => l.key === wrongLayerKey);
+  check(
+    !staleCached || staleCached.checksum !== sha(wrongBytes) || staleCached.groups.length === 0,
+    '错误暂存不在任何已发布组中',
+    `groups=${JSON.stringify(staleCached?.groups ?? [])}`,
+  );
+
+  // ---- B. Healthy worker takes over without re-submission ---------------
+  const submitCount = 1;
+  launchWorker('w-healthy');
+  const ready = await waitState(missingId, 'ready', 12_000);
+  check(ready.state === 'ready', '容量充足时健康 worker 自动接手并完成原请求（未重提）');
+  // The broken worker kept polling throughout; the healthy one still delivered.
+  await sleep(400);
+  const stillMissingAttempts = await getRequest(missingId);
+  check(
+    stillMissingAttempts.state === 'ready' && stillMissingAttempts.attempts >= 2,
+    '原请求未被重新提交即可完成',
+    `attempts=${stillMissingAttempts.attempts}, POST 次数≈${submitCount}`,
+  );
+
+  const delivered = await readGroup(CACHE_URL, missingId);
+  const wrongKeyLayer = delivered.layers.find((l) => l.key === wrongLayerKey);
+  check(
+    delivered.ok && delivered.layers.length === 3,
+    '接手者交付后整组可读',
+    `${delivered.layers.map((l) => l.key).join(', ')}`,
+  );
+  check(
+    wrongKeyLayer !== undefined &&
+      wrongKeyLayer.checksum === sha(await configuredBytes(wrongLayerKey)) &&
+      wrongKeyLayer.matchesExpected,
+    '同 key 的错误暂存没有被复用，最终字节等于队列配置清单',
+    `sha256=${wrongKeyLayer?.checksum.slice(0, 12)}`,
+  );
+  const missingLayerOk = delivered.layers.find((l) => l.key === 'test:unit-fixtures');
+  check(
+    missingLayerOk !== undefined && missingLayerOk.matchesExpected,
+    '缺失夹具的层由健康 worker 以配置内容补齐',
+  );
+
+  // Every delivered layer must byte-match the configured manifest.
+  for (const layer of delivered.layers) {
+    const expectedBytes = await configuredBytes(layer.key);
+    check(
+      layer.bytes.equals(expectedBytes) && layer.checksum === configuredChecksum(layer.key),
+      `最终字节与队列清单一致：${layer.key}`,
+      `sha256=${layer.checksum.slice(0, 12)}`,
+    );
+  }
+
+  // ---- C. Same key + same content keeps sharing -------------------------
+  // First a pure key request (not from any named set): deterministic content,
+  // still delivered and verified against the configured expectation.
+  await stopWorkers();
+  const pureId = 'manifest-pure-key';
+  await q('POST', '/requests', { id: pureId, keys: ['pure:key-1'], prepareMs: 40 });
+  launchWorker('w-pure');
+  const pureReady = await waitState(pureId, 'ready', 10_000);
+  check(pureReady.state === 'ready', '纯 key 请求照常完成');
+  const pureDelivered = await readGroup(CACHE_URL, pureId);
+  check(
+    pureDelivered.ok && pureDelivered.layers.length === 1,
+    '纯 key 请求整组可读且校验通过',
+    `key=${pureDelivered.layers[0]?.key}, sha256=${pureDelivered.layers[0]?.checksum.slice(0, 12)}`,
+  );
+  await stopWorkers();
+  await q('POST', `/requests/${encodeURIComponent(pureId)}/cancel`);
+  await waitState(pureId, 'cancelled', 6000);
+
+  const shareId = 'manifest-share';
+  const shareKeys = ['base:alpine-3.20', wrongLayerKey, 'test:unit-fixtures'];
+  const beforeShare = await usage();
+  const slotsBefore = beforeShare.slotsUsed;
+  const shareLayerBefore = beforeShare.layers.find((l) => l.key === wrongLayerKey);
+  const existingGroupsBefore = shareLayerBefore?.groups.length ?? 0;
+  const shareTouched = shareKeys.filter((k) => beforeShare.layers.some((l) => l.key === k));
+  check(
+    shareTouched.length === shareKeys.length,
+    '共享请求所需的正确层都已由前一个使用者准备齐全',
+    `slotsBefore=${slotsBefore}`,
+  );
+  await q('POST', '/requests', {
+    id: shareId,
+    keys: shareKeys,
+    prepareMs: 40,
+  });
+  launchWorker('w-share');
+  const shareReady = await waitState(shareId, 'ready', 10_000);
+  check(shareReady.state === 'ready', '同 key 同内容的正确层被共享，新请求直接复用并完成');
+  const afterShare = await usage();
+  check(
+    afterShare.slotsUsed === slotsBefore,
+    '共享层不新增槽位（同 key 同内容继续共享）',
+    `slotsUsed ${slotsBefore} -> ${afterShare.slotsUsed}`,
+  );
+  const shareLayerAfter = afterShare.layers.find((l) => l.key === wrongLayerKey);
+  check(
+    Boolean(shareLayerAfter?.groups.includes(missingId)),
+    '已有使用者仍在组清单中',
+    `groups=${JSON.stringify(shareLayerAfter?.groups ?? [])}`,
+  );
+  check(
+    Boolean(shareLayerAfter && shareLayerAfter.groups.length >= existingGroupsBefore + 1),
+    '新的使用者加入同一共享层（槽位仍是同一个）',
+    `groups=${JSON.stringify(shareLayerAfter?.groups ?? [])}`,
+  );
+  check(
+    (await readGroup(CACHE_URL, missingId)).ok,
+    '已有使用者仍可读取共享层（原组不受影响）',
+  );
+
+  // The old wrong bytes are gone; the slot holds configured content only.
+  const finalUsage = await usage();
+  const finalWeb = finalUsage.layers.find((l) => l.key === wrongLayerKey);
+  check(
+    finalWeb?.checksum === configuredChecksum(wrongLayerKey),
+    '同 key 槽位最终只保存与清单一致的字节',
+  );
+
+  await stopWorkers();
+  for (const id of [missingId, shareId]) {
+    await q('POST', `/requests/${encodeURIComponent(id)}/cancel`);
+    await waitState(id, 'cancelled', 6000);
+  }
+  check(!(await cacheKeys()).has(wrongLayerKey), '撤回后独占层释放');
+}
+
 async function scenarioRestart(): Promise<void> {
   const normalId = 'normal-docs';
 
@@ -761,17 +1041,22 @@ async function run(): Promise<number> {
     scenarioNormal,
   );
   await scenario(
-    '[2/4] 容量竞争 — 全有全无准入、写入即占槽、撤回释放共享槽位',
+    '[2/5] 容量竞争 — 全有全无准入、写入即占槽、撤回释放共享槽位',
     '全有全无准入 / 撤回释放槽位',
     scenarioCapacity,
   );
   await scenario(
-    '[3/4] 领取超时接手 — 只有当前领取者能交付',
+    '[3/5] 清单一致交付 — 错配夹具不得就绪、错配暂存不得复用、健康 worker 自动接手',
+    '错配拒绝 / 自动接手 / 最终字节符合清单 / 共享槽位',
+    scenarioManifest,
+  );
+  await scenario(
+    '[4/5] 领取超时接手 — 只有当前领取者能交付',
     '租约超时被接手 / 过期领取者不可交付',
     scenarioTakeover,
   );
   await scenario(
-    '[4/4] 重启恢复 — 队列与缓存独立重启，准备与撤回自动继续',
+    '[5/5] 重启恢复 — 队列与缓存独立重启，准备与撤回自动继续',
     '已就绪可读 / 准备与撤回自动继续',
     scenarioRestart,
   );

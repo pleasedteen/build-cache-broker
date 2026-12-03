@@ -40,6 +40,7 @@ import {
   sleep,
 } from './lib/util';
 import { RemoteError, remoteJson } from './lib/http-client';
+import { syntheticExpected, type ExpectedLayer } from './lib/content';
 
 const args = parseArgs();
 const dataDir = argValue(args, 'data-dir', join(process.cwd(), '.data', 'queue'));
@@ -50,13 +51,15 @@ const host = argValue(args, 'host', '127.0.0.1');
 const fallbackCapacity = argNumber(args, 'capacity', 6);
 const defaultLeaseMs = argNumber(args, 'lease-ms', 4000);
 const maxLayers = 64;
+/** How long a worker that failed on a mismatched fixture is skipped per request. */
+const MISMATCH_COOLDOWN_MS = 8000;
 
 interface CacheInfo {
   at: number;
   epoch: string;
   capacity: number;
   slotsUsed: number;
-  keys: Map<string, { size: number; checksum: string }>;
+  keys: Map<string, { size: number; checksum: string; expectedChecksum: string | null }>;
   groups: Set<string>;
   stagedBy: Map<string, string[]>;
 }
@@ -67,6 +70,43 @@ const claimLock = new Mutex();
 
 const store = new Store(dataDir);
 let fixtureSets: Record<string, string[]> = {};
+/** Layer metadata from the queue's configured fixture manifest. */
+let fixtureManifest = new Map<string, ExpectedLayer>();
+
+async function loadFixtureManifest(dir: string): Promise<Map<string, ExpectedLayer>> {
+  const out = new Map<string, ExpectedLayer>();
+  try {
+    const raw = await readFile(join(dir, 'manifest.json'), 'utf8');
+    const parsed = JSON.parse(raw) as {
+      layers?: Array<{ key?: unknown; size?: unknown; checksum?: unknown }>;
+    };
+    for (const layer of parsed.layers ?? []) {
+      if (typeof layer.key !== 'string' || typeof layer.checksum !== 'string') continue;
+      out.set(layer.key, {
+        key: layer.key,
+        size: typeof layer.size === 'number' ? layer.size : 0,
+        checksum: layer.checksum,
+      });
+    }
+  } catch {
+    /* no manifest: only pure-key requests are possible */
+  }
+  return out;
+}
+
+/**
+ * The checksum every layer of a request must have, per the configured
+ * manifest. Keys without a fixture have deterministic synthetic content, whose
+ * expectation both queue and workers derive identically.
+ */
+function expectedChecksumsFor(keys: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of keys) {
+    const known = fixtureManifest.get(key);
+    out[key] = known ? known.checksum : syntheticExpected(key).checksum;
+  }
+  return out;
+}
 
 async function loadFixtureSets(dir: string): Promise<Record<string, string[]>> {
   try {
@@ -163,6 +203,7 @@ function view(req: RequestRecord): RequestView {
       ready,
       percent: req.keys.length === 0 ? 0 : Math.round((ready / req.keys.length) * 100),
     },
+    attempts: req.attempts,
     claim: req.claim
       ? { workerId: req.claim.owner, expiresAt: req.claim.expiresAt, attempt: req.claim.attempt }
       : null,
@@ -194,7 +235,16 @@ async function fetchUsage(): Promise<CacheInfo | null> {
       epoch: usage.epoch,
       capacity: usage.capacity,
       slotsUsed: usage.slotsUsed,
-      keys: new Map(usage.layers.map((l) => [l.key, { size: l.size, checksum: l.checksum }])),
+      keys: new Map(
+        usage.layers.map((l) => [
+          l.key,
+          {
+            size: l.size,
+            checksum: l.checksum,
+            expectedChecksum: typeof l.expectedChecksum === 'string' ? l.expectedChecksum : null,
+          },
+        ]),
+      ),
       groups: new Set(usage.groups),
       stagedBy: new Map(
         usage.layers.map((l) => [l.key, Array.isArray(l.stagedBy) ? l.stagedBy : []]),
@@ -261,6 +311,7 @@ interface ClaimOutcome {
     preparedKeys: string[];
     prepareMs: number | null;
     state: RequestState;
+    expectedChecksums: Record<string, string>;
   } | null;
   todo: string[];
   reason?: string;
@@ -296,6 +347,19 @@ async function claimNext(
       freeSlots: free,
     });
 
+    // A cached layer only counts as prepared content if it matches the queue's
+    // configured manifest. Anything else is a (possibly old, possibly staged by
+    // another request) wrong blob that must not satisfy this request.
+    const expectedFor = (r: RequestRecord): Record<string, string> => expectedChecksumsFor(r.keys);
+    const validCached = (key: string, expectedChecksums: Record<string, string>): boolean => {
+      const meta = usage.keys.get(key);
+      if (!meta) return false;
+      const expected = expectedChecksums[key];
+      if (!expected) return true;
+      const reference = meta.expectedChecksum ?? meta.checksum;
+      return reference === expected && meta.checksum === expected;
+    };
+
     const pending = Object.values(state.requests)
       .filter((r) => r.state === 'pending')
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
@@ -315,6 +379,15 @@ async function claimNext(
       }
     }
 
+    // Workers that keep failing on a request (e.g. their fixture is missing or
+    // holds different bytes) are skipped for a cooldown so a healthy worker can
+    // take over without the request being re-submitted.
+    const nowMs = Date.now();
+    const recentlyFailed = (req: RequestRecord, worker: string): boolean => {
+      const entry = req.workerBlocks?.[worker];
+      return Boolean(entry && entry.until > nowMs);
+    };
+
     // Fairness / deadlock guard.
     //
     // A pending request can hold *partial* slots when its previous worker died
@@ -323,8 +396,10 @@ async function claimNext(
     // every pending partial holder's remaining need stays <= free slots.
     // (It holds when the lease expires, and admissions are the only thing that
     // shrinks free, so guarding admissions keeps it forever.)
-    const cached = new Set(usage.keys.keys());
-    const need = (r: RequestRecord) => r.keys.filter((k) => !cached.has(k)).length;
+    const need = (r: RequestRecord) => {
+      const expected = expectedFor(r);
+      return r.keys.filter((k) => !validCached(k, expected)).length;
+    };
     // A request holds partial slots only if *it* staged layers that are still
     // sitting in the cache. Sharing a cached key with someone else's group is
     // not holding a slot for it.
@@ -347,9 +422,18 @@ async function claimNext(
       free: number;
       stranded?: string[];
     } | null = null;
+    let skippedWorkers = 0;
 
     for (const req of targetId ? pending.filter((r) => r.id === targetId) : pending) {
-      const newKeys = req.keys.filter((k) => !occupied.has(k));
+      const expected = expectedFor(req);
+      if (recentlyFailed(req, workerId)) {
+        skippedWorkers += 1;
+        continue;
+      }
+      // Missing = not in the cache at all, or present with the wrong content
+      // (an old/wrong staging that replacement must overwrite, not reuse).
+      const missingKeys = req.keys.filter((k) => !validCached(k, expected));
+      const newKeys = missingKeys.filter((k) => !occupied.has(k));
       if (newKeys.length > free) {
         blocked ??= { id: req.id, newKeys: newKeys.length, free };
         continue;
@@ -379,12 +463,16 @@ async function claimNext(
         live.claim = { owner: workerId, token, expiresAt, attempt };
         live.attempts = attempt;
         live.error = null;
-        live.updatedAt = new Date(now).toISOString();
-        // Seed progress from what the cache already holds (resume support).
+        // Fresh worker for this request: drop any stale progress from a
+        // predecessor that pointed at non-matching bytes.
+        live.prepared = {};
         for (const key of live.keys) {
           const meta = usage.keys.get(key);
-          if (meta) live.prepared[key] = { size: meta.size, checksum: meta.checksum };
+          if (validCached(key, expected)) {
+            live.prepared[key] = { size: meta!.size, checksum: meta!.checksum };
+          }
         }
+        live.updatedAt = new Date(now).toISOString();
         pushHistory(live, 'claimed', { workerId, attempt, resumed: Object.keys(live.prepared).length });
         return {
           id: live.id,
@@ -392,6 +480,7 @@ async function claimNext(
           preparedKeys: live.keys.filter((k) => Boolean(live.prepared[k])),
           prepareMs: live.prepareMs,
           state: live.state,
+          expectedChecksums: expected,
         };
       });
 
@@ -405,18 +494,20 @@ async function claimNext(
         };
       }
 
+      const todo = granted.keys.filter((k) => !validCached(k, expected));
       for (const key of granted.keys) occupied.add(key);
       free = Math.max(0, usage.capacity - occupied.size);
 
       return {
         claim: { token, workerId, attempt, expiresAt, leaseMs, serverNow: Date.now() },
         request: granted,
-        todo: granted.keys.filter((k) => !usage.keys.has(k)),
+        todo,
         capacity: capacitySnapshot(),
       };
     }
 
-    const reason = pending.length === 0 ? 'no_pending' : 'capacity';
+    const reason =
+      pending.length === 0 ? 'no_pending' : skippedWorkers > 0 ? 'worker_cooldown' : 'capacity';
     return {
       claim: null,
       request: null,
@@ -593,6 +684,44 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
       return sendJson(res, 200, { ok: true, request: view(record) });
     }
 
+    if (parts.length === 3 && action === 'abandon' && method === 'POST') {
+      // A worker that cannot supply the configured bytes (missing fixture or
+      // mismatched local content) stands down at once instead of holding the
+      // lease until expiry or publishing a substitute.
+      const body = await readJson<{ token?: string; reason?: string; key?: string }>(req);
+      const token = String(body.token ?? '');
+      const reason = typeof body.reason === 'string' && body.reason ? body.reason : 'worker_failed';
+      const record = await store.mutate((draft) => {
+        const live = findRequest(draft, id);
+        try {
+          assertActiveClaim(live, token, now);
+        } catch {
+          return null;
+        }
+        const claimOwner = live.claim!.owner;
+        const until = Date.now() + MISMATCH_COOLDOWN_MS;
+        live.workerBlocks ??= {};
+        live.workerBlocks[claimOwner] = { until, reason };
+        live.state = 'pending';
+        live.claim = null;
+        live.error = reason;
+        live.prepared = {};
+        live.updatedAt = new Date().toISOString();
+        pushHistory(live, 'worker_abandoned', {
+          workerId: claimOwner,
+          reason,
+          key: typeof body.key === 'string' ? body.key : null,
+          cooldownMs: MISMATCH_COOLDOWN_MS,
+        });
+        return live;
+      });
+      if (!record) {
+        throw new HttpError(409, 'stale_claim', 'this worker no longer holds the lease');
+      }
+      jsonLog('queue', 'worker_abandoned', { id, reason });
+      return sendJson(res, 200, { ok: true, request: view(record) });
+    }
+
     if (parts.length === 3 && action === 'finalize' && method === 'POST') {
       const body = await readJson<{ token?: string }>(req);
       const token = String(body.token ?? '');
@@ -640,20 +769,21 @@ async function finalizeRequest(id: string, token: string, res: ServerResponse): 
   if (!pre) throw new HttpError(404, 'request_not_found', `request ${id} not found`);
   assertActiveClaim(pre, token, Date.now());
 
+  const expectedChecksums = expectedChecksumsFor(pre.keys);
   try {
     await remoteJson(
       `${cacheUrl}/groups/${encodeURIComponent(id)}/finalize`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ keys: pre.keys }),
+        body: JSON.stringify({ keys: pre.keys, expectedChecksums }),
       },
       2500,
     );
   } catch (err) {
     if (err instanceof RemoteError) {
       if (err.status === 409) {
-        throw new HttpError(409, 'layers_missing', 'cache reports some layers are still missing', {
+        throw new HttpError(409, 'layers_missing', 'cache refused to publish the group', {
           detail: err.body,
         });
       }
@@ -833,6 +963,7 @@ const server = createServer((req, res) => {
 
 async function main(): Promise<void> {
   fixtureSets = await loadFixtureSets(fixtureDir);
+  fixtureManifest = await loadFixtureManifest(fixtureDir);
   await ensureDir(dataDir);
   await store.load();
   server.listen(port, host, () => {
@@ -842,6 +973,7 @@ async function main(): Promise<void> {
       dataDir,
       cacheUrl,
       fixtureSets: Object.keys(fixtureSets),
+      manifestLayers: fixtureManifest.size,
     });
   });
   setInterval(() => {

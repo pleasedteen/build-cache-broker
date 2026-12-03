@@ -57,8 +57,14 @@ node dist/build.js --request <id> --cache-url http://127.0.0.1:7100
 3. **全有全无准入**：请求只有在「它缺的全部层能一次性放下」时才可能被领取。因此两个请求不会各占一部分槽而互相卡死。
 4. **公平（防饿死）**：已持有部分槽的 `pending` 请求（前任工人死后遗留）在剩余容量耗尽前必须仍能补齐。若新准入会把它饿死，队列拒绝该准入（`reason=capacity`，`detail.wouldStrandPartialHolders`）。
 5. **只有当前领取者能交付**：领取返回一次性 `token` 与到期时间。`finalize`（以及进度/续租）校验 token 与到期时间，过期接手后旧 token 一律 `409 stale_claim`。即使缓存侧已提交又与交接竞争，队列会立即回滚该组。
-6. **撤回**：准备中、已就绪均可撤回（`202`，`state=cancelling`）。队列立刻作废租约；缓存可达时随即释放。**缓存不可达时仍接受撤回**，请求停在 `cancelling` 并在对账循环中重试，直到缓存确认释放才变 `cancelled`。撤回完成后该组不可读、独占层被删除并释放槽位；与其他构建共享的层继续服务。
-7. **重启恢复**：队列与缓存各自从独立快照恢复。已就绪且未撤回的组继续可读；未完成的准备被重新领取（已写入的层被跳过）；未完成的撤回被继续执行。缓存重启会生成新 `epoch`；若已就绪组的缓存内容遗失，队列会把它降回 `pending` 重新准备，避免「可读但内容缺失」。
+6. **交付字节必须符合队列配置的清单**：队列从 `fixtures/manifest.json` 读取每个命名层的 `sha256`（无夹具的纯 key 请求使用确定性合成内容，队列与工作进程以同一算法推导同一期望值）。
+   - 工作进程领取时收到每个层的 `expectedChecksums`。夹具缺失、或**同名文件内容不符**时，工作进程**不会**发布替代内容：它上报 `POST /requests/:id/abandon`（`reason=fixture_mismatch`），请求不会就绪，本工作进程在短暂冷却期内不再领取该请求。
+   - 缓存写入与 `finalize` 都按配置清单校验：内容不符的写入返回 `409 content_mismatch`；**旧的错误暂存即便同 key 也不能被当作已准备或直接发布**——未发布的错误层会被正确内容覆盖（`replacedConflict=true`），已发布的层则拒绝改写。
+   - 容量充足时，即使错配的工作进程持续轮询，健康工作进程也会在冷却期后**自动接手并完成原请求，无须重提**。
+   - 同 key 且内容正确的层继续共享同一槽位；已有使用者（已 finalize 的组）仍可读取，纯 key 请求照常完成。
+   - 构建侧 `readGroup` 同时校验组清单中的 `expectedChecksum`，最终字节必须等于队列配置的清单，而不只是与缓存自洽。
+7. **撤回**：准备中、已就绪均可撤回（`202`，`state=cancelling`）。队列立刻作废租约；缓存可达时随即释放。**缓存不可达时仍接受撤回**，请求停在 `cancelling` 并在对账循环中重试，直到缓存确认释放才变 `cancelled`。撤回完成后该组不可读、独占层被删除并释放槽位；与其他构建共享的层继续服务。
+8. **重启恢复**：队列与缓存各自从独立快照恢复。已就绪且未撤回的组继续可读；未完成的准备被重新领取（已写入的层被跳过）；未完成的撤回被继续执行。缓存重启会生成新 `epoch`；若已就绪组的缓存内容遗失，队列会把它降回 `pending` 重新准备，避免「可读但内容缺失」。
 
 ---
 
@@ -77,6 +83,7 @@ node dist/build.js --request <id> --cache-url http://127.0.0.1:7100
 | `POST` | `/requests/:id/claim` | 定向领取 |
 | `POST` | `/requests/:id/heartbeat` | 续租 `{token, leaseMs}` |
 | `POST` | `/requests/:id/progress` | 上报已写入层并续租 `{token, leaseMs, layers:[{key,size,checksum}]}` |
+| `POST` | `/requests/:id/abandon` | 工作进程无法提供配置字节时放弃 `{token, reason, key}`；请求回到 `pending` |
 | `POST` | `/requests/:id/finalize` | 交付 `{token}`；仅当前租约持有者可用 |
 
 `POST /requests` 请求体：
@@ -96,13 +103,14 @@ node dist/build.js --request <id> --cache-url http://127.0.0.1:7100
 {
   "claim": { "token": "...", "workerId": "w1", "attempt": 1,
              "expiresAt": 1790000000000, "leaseMs": 3000 },
-  "request": { "id": "req-...", "keys": [...], "preparedKeys": [...], "prepareMs": 120, "state": "preparing" },
+  "request": { "id": "req-...", "keys": [...], "preparedKeys": [...], "prepareMs": 120, "state": "preparing",
+               "expectedChecksums": { "cap:a1": "<sha256>" } },
   "todo": ["cap:a1"],              // 本次还需写入的层
   "capacity": { "capacity": 6, "slotsUsed": 3, "freeSlots": 3 }
 }
 ```
 
-无请求可领取时 `claim` 为 `null`，`reason` 为 `no_pending` / `capacity` / `cache_unavailable` / `not_claimable`。
+无请求可领取时 `claim` 为 `null`，`reason` 为 `no_pending` / `capacity` / `cache_unavailable` / `not_claimable` / `worker_cooldown`（该工作进程刚因夹具/内容不符放弃过此请求，等待健康工作进程接手）。
 
 `GET /requests/:id` 响应（节选）：
 
@@ -126,11 +134,11 @@ node dist/build.js --request <id> --cache-url http://127.0.0.1:7100
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/health`、`/usage` | 健康、槽位、各层归属（含 `stagedBy`）|
-| `PUT` | `/layers/:key?requestId=:id` | 写入层（原始字节）。立即占槽；同 key 同内容去重；满则 `409 cache_full` |
+| `PUT` | `/layers/:key?requestId=:id` | 写入层（原始字节）。立即占槽；同 key 同内容去重；内容不符配置清单或已发布层内容冲突返回 `409`；未发布的错误暂存可被正确内容覆盖 |
 | `GET` | `/layers/:key` | 仅当该层属于某个已 `finalize` 的组时可读 |
-| `GET` | `/groups/:id` | 组清单；未 finalize 返回 `409 group_incomplete` |
+| `GET` | `/groups/:id` | 组清单（含 `expectedChecksum`）；未 finalize 返回 `409 group_incomplete` |
 | `GET` | `/groups/:id/layers/:key` | 组内层读取（构建推荐路径）|
-| `POST` | `/groups/:id/finalize` | `{keys}` 让整组一次性可见 |
+| `POST` | `/groups/:id/finalize` | `{keys, expectedChecksums}` 让整组一次性可见；与清单不符的层拒绝发布 |
 | `POST` | `/groups/:id/release` | 撤回：删除组并回收无其他引用的层 |
 | `GET` | `/layers` | 列出所有层及其归属组 |
 
@@ -151,7 +159,7 @@ node dist/build.js --request <id> [--cache-url http://127.0.0.1:7100]
 - `fixtures/layers/*.bin`：每层的内容。
 - `fixtures/sets.json`：命名构建集合（`web-build`、`api-build`、`rust-build`、`docs-build`、`assets-build`）。
 
-工作进程优先从夹具取层；夹具中没有的 key 会退化为确定性合成内容，因此任意 key 都可被准备。
+工作进程优先从夹具取层；夹具中没有的 key 会退化为确定性合成内容，因此任意 key 都可被准备。无论来自夹具还是合成，交付字节都必须匹配队列从 `manifest.json` 推导的期望 `sha256`；缺失或同名文件内容不符时，工作进程放弃该请求（不会用替代内容让它就绪），由其他工作进程接手。
 
 ---
 
@@ -176,6 +184,7 @@ node dist/build.js --request <id> [--cache-url http://127.0.0.1:7100]
 | --- | --- |
 | 正常交付 | 就绪前组/层均不可读（含写入中的部分组）；就绪后全部层可读且 sha256 通过 |
 | 容量竞争 | 同层共享只占一槽；全有全无准入；部分占槽请求不被饿死；撤回就绪请求释放独占槽位、保留共享层 |
+| 清单一致交付 | 夹具缺失/同名文件内容不符时不就绪、不发布替代内容；旧错误暂存同 key 不复用、不可直接发布；容量充足时健康 worker 自动接手原请求（无须重提）；同 key 同内容继续共享且已有使用者仍可读；纯 key 请求照常；最终字节与队列清单逐字节一致 |
 | 超时接手 | 领取后失联，其他进程在租约到期后接手；旧领取者交付被 `409 stale_claim` 拒绝 |
 | 重启恢复 | 缓存不可达时撤回仍被接受并显示 `cancelling`；队列与缓存分别重启；已就绪保持可读；未完成准备与撤回自动继续；撤回后失去读取资格、释放槽位 |
 
@@ -196,6 +205,7 @@ src/
   lib/
     store.ts            队列持久化快照（单写者、原子 fsync）
     types.ts            共享类型
+    content.ts          配置清单期望值 / 确定性合成内容
     build-reader.ts     构建读取（组清单 + 校验）
     http-client.ts      带超时的远端调用
     mutex.ts            串行化锁

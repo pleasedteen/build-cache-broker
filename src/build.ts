@@ -22,14 +22,14 @@ async function main(): Promise<void> {
     const result = await readGroup(cacheUrl, requestId);
     for (const layer of result.layers) {
       process.stdout.write(
-        `${result.ok && layer.checksumOk ? 'OK  ' : 'BAD '} ${layer.key} ` +
-          `${layer.size}B sha256=${layer.checksum.slice(0, 16)}…\n`,
+        `${result.ok && layer.checksumOk && layer.matchesExpected ? 'OK  ' : 'BAD '} ${layer.key} ` +
+          `${layer.size}B sha256=${layer.checksum.slice(0, 16)}…${layer.matchesExpected ? '' : ' (differs from manifest)'}\n`,
       );
     }
     process.stdout.write(
       result.ok
-        ? `group ${requestId} readable: ${result.layers.length}/${result.layers.length} layers verified\n`
-        : `group ${requestId} read FAILED checksum verification\n`,
+        ? `group ${requestId} readable: ${result.layers.length}/${result.layers.length} layers verified against manifest\n`
+        : `group ${requestId} read FAILED manifest/checksum verification\n`,
     );
     process.exit(result.ok ? 0 : 1);
   } catch (err) {

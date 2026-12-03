@@ -10,11 +10,13 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ClaimResult } from './lib/types';
+import { syntheticLayerBytes } from './lib/content';
 import {
   argNumber,
   argValue,
   jsonLog,
   parseArgs,
+  sha256,
   sleep,
 } from './lib/util';
 import { RemoteError, remoteJson, remoteJsonOk } from './lib/http-client';
@@ -40,11 +42,11 @@ async function loadFixtureIndex(): Promise<Map<string, LayerFixture>> {
   const index = new Map<string, LayerFixture>();
   try {
     const manifest = JSON.parse(await readFile(join(fixtureDir, 'manifest.json'), 'utf8')) as {
-      layers: Array<{ key: string; file: string; checksum: string }>;
+      layers: Array<{ key: string; file: string; checksum?: string }>;
     };
     for (const layer of manifest.layers) {
       const bytes = await readFile(join(fixtureDir, layer.file));
-      index.set(layer.key, { bytes, checksum: layer.checksum });
+      index.set(layer.key, { bytes, checksum: sha256(bytes) });
     }
   } catch (err) {
     jsonLog(workerId, 'fixture_missing', {
@@ -56,27 +58,52 @@ async function loadFixtureIndex(): Promise<Map<string, LayerFixture>> {
   return index;
 }
 
-/** Fall back to deterministic synthetic content if the fixture lacks a key. */
-function synthesize(key: string): LayerFixture {
-  const body = Buffer.from(
-    JSON.stringify({
-      layer: key,
-      generator: 'ci-cache-warmup/synthetic',
-      payload: Array.from({ length: 8 }, (_, i) => `${key}#${i}`),
-    }),
-    'utf8',
-  );
-  return { bytes: body, checksum: '' };
-}
-
-async function materialize(key: string): Promise<LayerFixture> {
+/**
+ * Content this worker can deliver for `key`, or null when it cannot deliver
+ * the configured bytes.
+ *
+ * A fixture hit whose bytes disagree with the queue's configured manifest is a
+ * *wrong* fixture — it must not be published under this key. Keys without any
+ * fixture still get deterministic synthetic content (pure key requests). The
+ * synthetic bytes are verified against the expectation too, so a genuinely
+ * unknown key can never publish mismatched content either.
+ */
+async function materialize(
+  key: string,
+  expected: string | undefined,
+): Promise<LayerFixture | null> {
   const index = await loadFixtureIndex();
   const hit = index.get(key);
-  if (hit) return hit;
-  return synthesize(key);
+  if (hit) {
+    if (expected && hit.checksum !== expected) return null;
+    return hit;
+  }
+  if (!expected) return { bytes: syntheticLayerBytes(key), checksum: '' };
+  const synthetic = syntheticLayerBytes(key);
+  if (sha256(synthetic) !== expected) return null;
+  return { bytes: synthetic, checksum: expected };
 }
 
 class Abandoned extends Error {}
+
+/**
+ * Worker cannot supply the configured bytes for a layer. Stand down at once:
+ * report to the queue so it re-queues the request for another worker (this one
+ * is put on a short cooldown), and never write a substitute.
+ */
+class Unproducible extends Error {
+  constructor(public key: string) {
+    super(`no local content matches the configured manifest for ${key}`);
+  }
+}
+
+async function queueBestEffort<T>(path: string, init: RequestInit): Promise<T | null> {
+  try {
+    return await remoteJson<T>(`${queueUrl}${path}`, init, 1200);
+  } catch {
+    return null;
+  }
+}
 
 async function must<T>(fn: () => Promise<T>, label: string, leaseDeadline: number): Promise<T> {
   // Retries transient failures while the lease is alive; a dead lease means the
@@ -193,20 +220,29 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
   try {
     for (const key of todo) {
       if (prepareMs > 0) await simulateWork(prepareMs);
-      const content = await materialize(key);
+      const expected = request.expectedChecksums?.[key];
+      const content = await materialize(key, expected);
+      if (!content) throw new Unproducible(key);
 
       if (schedulerNow() > renewedAt + leaseMs / 2) await renew();
 
       const written = await must(
         () =>
-          cache<{ size: number; checksum: string; deduplicated?: boolean }>(
-            `/layers/${encodeURIComponent(key)}?requestId=${encodeURIComponent(id)}`,
+          cache<{ size: number; checksum: string; deduplicated?: boolean; matchesExpected?: boolean }>(
+            `/layers/${encodeURIComponent(key)}?requestId=${encodeURIComponent(id)}` +
+              (expected ? `&expectedChecksum=${encodeURIComponent(expected)}` : ''),
             { method: 'PUT', body: content.bytes, headers: { 'content-type': 'application/octet-stream' } },
             5000,
           ),
         `write ${key}`,
         deadline,
       );
+      // The cache re-validates against the configured manifest; if it accepted
+      // different bytes anyway, treat it as unproducible rather than report
+      // false progress.
+      if (expected && written.checksum !== expected) {
+        throw new Unproducible(key);
+      }
 
       await must(
         () =>
@@ -239,6 +275,15 @@ async function prepareRequest(grant: NonNullable<ClaimResult['claim']>, request:
   } catch (err) {
     if (err instanceof Abandoned) {
       jsonLog(workerId, 'abandoned', { request: id, reason: err.message });
+      return;
+    }
+    if (err instanceof Unproducible) {
+      jsonLog(workerId, 'unproducible', { request: id, key: err.key });
+      await queueBestEffort(`/requests/${encodeURIComponent(id)}/abandon`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: grant.token, reason: 'fixture_mismatch', key: err.key }),
+      });
       return;
     }
     jsonLog(workerId, 'failed', {

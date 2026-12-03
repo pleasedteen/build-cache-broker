@@ -12,6 +12,8 @@ export interface LayerReadResult {
   checksum: string;
   bytes: Buffer;
   checksumOk: boolean;
+  /** True when the bytes match the configured manifest, not just the cache's own record. */
+  matchesExpected: boolean;
 }
 
 export interface GroupReadResult {
@@ -59,12 +61,21 @@ export async function readGroup(cacheUrl: string, requestId: string): Promise<Gr
       }
       const bytes = Buffer.from(await res.arrayBuffer());
       const checksum = sha256(bytes);
+      // The manifest states both the bytes the cache published and the bytes
+      // the queue's configured manifest expects. A build only succeeds when
+      // the delivered bytes are the configured ones; self-consistent but wrong
+      // content (e.g. a stale/wrong staging) must never pass.
+      const matchesExpected =
+        typeof layer.expectedChecksum === 'string' && layer.expectedChecksum.length > 0
+          ? checksum === layer.expectedChecksum
+          : true;
       return {
         key: layer.key,
         size: bytes.length,
         checksum,
         bytes,
         checksumOk: checksum === layer.checksum,
+        matchesExpected,
       };
     }),
   );
@@ -72,6 +83,6 @@ export async function readGroup(cacheUrl: string, requestId: string): Promise<Gr
     requestId,
     epoch: manifest.epoch,
     layers,
-    ok: layers.every((l) => l.checksumOk),
+    ok: layers.every((l) => l.checksumOk && l.matchesExpected),
   };
 }

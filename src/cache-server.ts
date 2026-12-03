@@ -61,6 +61,12 @@ interface CacheState {
   groups: Record<string, GroupRecord>;
   /** requestId -> keys staged by that request but not yet finalized. */
   staging: Record<string, { keys: string[] }>;
+  /**
+   * Expected checksum per layer key, learned from the queue's configured
+   * manifest (via writes and finalize). A staged layer whose bytes do not match
+   * this expectation must never count as prepared or be published.
+   */
+  expectations: Record<string, string>;
 }
 
 const args = parseArgs();
@@ -90,9 +96,18 @@ async function load(): Promise<void> {
     });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-    state = { version: 1, capacity, epoch: '', slots: {}, groups: {}, staging: {} };
+    state = {
+      version: 1,
+      capacity,
+      epoch: '',
+      slots: {},
+      groups: {},
+      staging: {},
+      expectations: {},
+    };
   }
   state.capacity = capacity;
+  state.expectations ??= {};
   state.epoch = newEpoch();
   // Staging survives restarts on purpose: layers already in slots stay
   // attributed to their request, so a later revocation can still free them.
@@ -136,6 +151,7 @@ function usage(): CacheUsage {
       key,
       size: state.slots[key].size,
       checksum: state.slots[key].checksum,
+      expectedChecksum: state.expectations[key] ?? null,
       groups: groupsReferencing(key),
       stagedBy: Object.entries(state.staging)
         .filter(([, s]) => s.keys.includes(key))
@@ -143,6 +159,16 @@ function usage(): CacheUsage {
     })),
     groups: Object.keys(state.groups),
   };
+}
+
+/** Layers that are published as part of a finalized group. */
+function isPublished(key: string): boolean {
+  return groupsReferencing(key).length > 0;
+}
+
+/** The checksum the queue's configured manifest expects for a layer, if known. */
+function expectedFor(key: string, fromBody?: Record<string, string>): string | undefined {
+  return fromBody?.[key] ?? state.expectations[key];
 }
 
 function manifestFor(requestId: string, group: GroupRecord) {
@@ -156,6 +182,10 @@ function manifestFor(requestId: string, group: GroupRecord) {
         key,
         size: l.size,
         checksum: l.checksum,
+        // The queue's configured manifest expectation, when known. Builds use
+        // this to prove the delivered bytes are the configured ones, not merely
+        // self-consistent with whatever the cache happens to hold.
+        expectedChecksum: state.expectations[key] ?? null,
         epoch: l.epoch,
         createdAt: l.createdAt,
         downloadUrl: `/groups/${encodeURIComponent(requestId)}/layers/${encodeURIComponent(key)}`,
@@ -251,21 +281,51 @@ async function handleLayer(
   if (parts.length === 1 && (method === 'PUT' || method === 'POST')) {
     const key = decodeSegment(parts[0]);
     const requestId = url.searchParams.get('requestId') ?? req.headers['x-request-id'];
+    const expectedParam = url.searchParams.get('expectedChecksum');
     const body = await readRaw(req, 32_000_000);
     const checksum = sha256(body);
     return lock.run(async () => {
-      let deduplicated = false;
-      if (state.slots[key]) {
-        if (state.slots[key].checksum !== checksum) {
+      // The queue's manifest expectation wins over a worker-supplied hint; a
+      // supplied expectation is recorded so later writes are validated against
+      // the same configured content.
+      if (typeof expectedParam === 'string' && expectedParam) {
+        const known = state.expectations[key];
+        if (known && known !== expectedParam) {
+          throw new HttpError(
+            409,
+            'expectation_conflict',
+            `layer ${key} expectation conflicts with the configured manifest`,
+            { key, expectedChecksum: known },
+          );
+        }
+        state.expectations[key] = expectedParam;
+      }
+      const expected = state.expectations[key];
+      if (expected && checksum !== expected) {
+        throw new HttpError(
+          409,
+          'content_mismatch',
+          `layer ${key} content does not match the configured manifest`,
+          { key, expectedChecksum: expected, receivedChecksum: checksum },
+        );
+      }
+
+      const existing = state.slots[key];
+      if (existing && existing.checksum !== checksum) {
+        if (isPublished(key)) {
+          // Never mutate bytes a build may already be reading.
           throw new HttpError(
             409,
             'layer_conflict',
-            `layer ${key} already exists with different content`,
-            { key, checksum: state.slots[key].checksum },
+            `layer ${key} is published with different content`,
+            { key, checksum: existing.checksum },
           );
         }
-        deduplicated = true;
-      } else {
+        // Unpublished wrong staging (e.g. from a worker missing its fixture) is
+        // replaced by the correct content; it never becomes visible as-is.
+        delete state.slots[key];
+      }
+      if (!state.slots[key]) {
         if (Object.keys(state.slots).length >= state.capacity) {
           throw new HttpError(409, 'cache_full', `cache is full (${state.capacity} slots)`, {
             capacity: state.capacity,
@@ -283,10 +343,12 @@ async function handleLayer(
       }
       if (typeof requestId === 'string' && requestId) stageKey(requestId, key);
       await persist();
+      const deduplicated = Boolean(existing) && existing.checksum === checksum;
       if (!deduplicated) {
         jsonLog('cache', 'layer_staged', {
           key,
           requestId: requestId ?? null,
+          replacedConflict: Boolean(existing),
           slotsUsed: Object.keys(state.slots).length,
         });
       }
@@ -295,10 +357,13 @@ async function handleLayer(
         key,
         size: state.slots[key].size,
         checksum,
+        expectedChecksum: expected ?? null,
+        matchesExpected: expected ? checksum === expected : true,
         epoch: state.slots[key].epoch,
         slotsUsed: Object.keys(state.slots).length,
         capacity: state.capacity,
         deduplicated,
+        replacedConflict: Boolean(existing),
       });
     });
   }
@@ -364,15 +429,52 @@ async function handleGroup(
   }
 
   if (parts.length === 2 && action === 'finalize' && method === 'POST') {
-    const body = await readJson<{ keys?: string[] }>(req);
+    const body = await readJson<{
+      keys?: string[];
+      expectedChecksums?: Record<string, string>;
+    }>(req);
     const keys = [...new Set((body.keys ?? []).map(String))];
     if (keys.length === 0) throw new HttpError(400, 'keys_required', 'keys must be non-empty');
+    const expectedBody = body.expectedChecksums ?? {};
     return lock.run(async () => {
       const missing = keys.filter((k) => !state.slots[k]);
       if (missing.length > 0) {
         throw new HttpError(409, 'layers_missing', 'every layer must exist before finalize', {
           missing,
         });
+      }
+      // Record configured expectations, then refuse to publish anything that
+      // does not match them. Wrong staged bytes never become readable.
+      for (const key of keys) {
+        const expected = expectedFor(key, expectedBody);
+        if (!expected) continue;
+        const known = state.expectations[key];
+        if (known && known !== expected) {
+          throw new HttpError(
+            409,
+            'expectation_conflict',
+            `layer ${key} expectation conflicts with the configured manifest`,
+            { key, expectedChecksum: known },
+          );
+        }
+        state.expectations[key] = expected;
+      }
+      const mismatched = keys
+        .filter((k) => state.expectations[k] && state.slots[k].checksum !== state.expectations[k])
+        .map((k) => ({
+          key: k,
+          expectedChecksum: state.expectations[k],
+          actualChecksum: state.slots[k].checksum,
+          published: isPublished(k),
+        }));
+      if (mismatched.length > 0) {
+        await persist();
+        throw new HttpError(
+          409,
+          'content_mismatch',
+          'some layers do not match the configured manifest',
+          { mismatch: mismatched },
+        );
       }
       const existing = state.groups[requestId];
       state.groups[requestId] = {

@@ -50,6 +50,12 @@ export interface RequestRecord {
   cancelledAt: string | null;
   /** Cache epoch observed when the group became readable. */
   cacheEpoch: string | null;
+  /**
+   * Per-worker cooldowns after a worker could not complete this request (for
+   * example a missing fixture or mismatched local bytes). Lets a healthy worker
+   * take over while the failing one keeps polling.
+   */
+  workerBlocks?: Record<string, { until: number; reason: string }>;
   history: HistoryEntry[];
 }
 

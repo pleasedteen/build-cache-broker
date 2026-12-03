@@ -29,6 +29,8 @@ export interface RequestView {
   keys: string[];
   layers: LayerView[];
   progress: { total: number; ready: number; percent: number };
+  /** How many times a worker has been granted this request. */
+  attempts: number;
   claim: { workerId: string; expiresAt: number; attempt: number } | null;
   capacity: CapacityView;
   error: string | null;
@@ -71,6 +73,8 @@ export interface ClaimGrant {
     preparedKeys: string[];
     prepareMs: number | null;
     state: RequestState;
+    /** Checksums from the queue's configured manifest, per layer key. */
+    expectedChecksums: Record<string, string>;
   };
   todo: string[];
   capacity: CapacityView;
@@ -93,6 +97,8 @@ export interface CacheGroupManifest {
     key: string;
     size: number;
     checksum: string;
+    /** Checksum the queue's configured manifest expects, if known. */
+    expectedChecksum?: string | null;
     epoch: string;
     createdAt: string;
     downloadUrl: string;
@@ -108,6 +114,7 @@ export interface CacheUsage {
     key: string;
     size: number;
     checksum: string;
+    expectedChecksum: string | null;
     groups: string[];
     stagedBy: string[];
   }>;
